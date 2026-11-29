@@ -563,6 +563,7 @@ export const enUS: Record<string, string> = {
     'research.report.complete': 'Complete',
     'research.report.summary': 'Summary',
     'research.report.full': 'Full conclusion',
+    'research.report.limitations': 'Limitations & caveats ({count})',
     'research.report.copy': 'Copy conclusion',
     'research.review.sourceLabel': 'This is an independent review of:',
     'research.review.openSource': 'Open source research',

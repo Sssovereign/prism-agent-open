@@ -10,7 +10,7 @@ import CopyMessageButton from '../conversation/CopyMessageButton.vue';
 import ResearchRail from './ResearchRail.vue';
 import type {ResearchRailItem} from './ResearchRail.vue';
 import {t} from '../ui/i18n/index';
-import {phaseNavLabel,phaseAtScroll,railGroupKey,claimTargetIndex,speechSummary,inputViewOf,majorityVerdict,dispositionFields,reviewSubjectFor,reviewCriteriaFor,storedClaims,type ClaimTarget,type ResearchCriterionDraft} from '../view-model/research';
+import {phaseNavLabel,phaseAtScroll,railGroupKey,claimTargetIndex,speechSummary,inputViewOf,majorityVerdict,dispositionFields,reviewSubjectFor,reviewCriteriaFor,storedClaims,linkRecordRefs,type ClaimTarget,type ResearchCriterionDraft} from '../view-model/research';
 const props=withDefaults(defineProps<{runId:string;status:string;mode:'debate'|'jury';busy:boolean;failure?:string;objective?:string;withRail?:boolean}>(),{withRail:true});
 export interface ResearchReviewDraft {
  sourceRunId:string;
@@ -229,6 +229,18 @@ async function scrollToAnchor(anchor:string,kind:'phase'|'record'|'claim'='phase
  flash.value=anchor;setTimeout(()=>{if(flash.value===anchor)flash.value='';},1600);
 }
 async function locateClaim(claimId:string){navActive.value=claimTargets.value.get(claimId)?.phaseId??'';await scrollToAnchor(claimId,'claim');}
+function withRecordLinks(text:string){return linkRecordRefs(text,snapshot.value?.records??[]);}
+function onFlowClick(event:MouseEvent){
+ const anchor=(event.target as HTMLElement|null)?.closest<HTMLAnchorElement>('a[href^="#prism-record:"]');
+ if(!anchor)return;
+ event.preventDefault();
+ const recordId=anchor.getAttribute('href')?.slice('#prism-record:'.length)??'';
+ if(recordId)void scrollToAnchor(recordId,'record');
+}
+function jumpToSection(id:string){
+ navActive.value=id;
+ void scrollToAnchor(id,'phase');
+}
 const inheritedClaims=computed(()=>new Map((snapshot.value?.records??[]).map(record=>[record.id,storedClaims(record).filter(claim=>claimTargets.value.get(claim.id)?.phaseId===null)])));
 async function load(){
  const id=props.runId,generation=++epoch;clearTimeout(timer);
@@ -240,9 +252,24 @@ async function summarize(){actionBusy.value=true;try{await v1(`/api/v1/runs/${pr
 watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer);clearTimeout(copiedTimer);});
 </script>
 <template>
-<article ref="flow" class="research-flow" :class="{ 'has-report': snapshot?.report }" :aria-label="t('research.nav.label')">
+<article ref="flow" class="research-flow" :class="{ 'has-report': snapshot?.report }" :aria-label="t('research.nav.label')" @click="onFlowClick">
  <!-- 左缘阶段导轨：绝对定位锚定 conversation-region（与 ConversationRail 同几何），随内容滚动保持悬浮。 -->
  <ResearchRail v-if="withRail&&railItems.length>=2" :items="railItems" :active-id="navActive" @locate="onRailLocate" />
+ <!-- 顶部吸顶目录：有报告时含摘要/完整结论快捷入口，其后接各阶段胶囊 -->
+ <nav v-if="nav.length||snapshot?.report" ref="navEl" class="phase-nav" :class="{pinned:navPinned}" :aria-label="t('research.nav.label')">
+  <template v-if="snapshot?.report">
+   <button v-if="reportSummary" type="button" class="phase-nav-chip phase-nav-report" :class="{active:navActive==='report-summary'}" @click="jumpToSection('report-summary')">
+    {{t('research.report.summary')}}
+   </button>
+   <button type="button" class="phase-nav-chip phase-nav-report" :class="{active:navActive==='report-conclusion'}" @click="jumpToSection('report-conclusion')">
+    {{t('research.report.full')}}
+   </button>
+   <span v-if="nav.length" class="nav-sep" aria-hidden="true"></span>
+  </template>
+  <button v-for="item in nav" :key="item.id" type="button" class="phase-nav-chip" :class="{active:navActive===item.id}" :data-state="item.status" @click="jumpToSection(item.id)">
+   <span class="nav-dot"></span>{{item.label}}
+  </button>
+ </nav>
  <header v-if="!snapshot?.report" class="research-head">
   <ModeIcon :mode="mode" class="research-mode-icon" />
   <h2>{{modeLabel}}<span class="tag-mock">{{t('research.experimentTag')}}</span></h2>
@@ -263,8 +290,9 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
   <p class="report-meta">{{t('research.report.stats',{sources:snapshot.report.sourceCount,claims:snapshot.report.claimCount,evidence:snapshot.report.evidenceCount})}}</p>
   <p v-if="snapshot.report.evidenceStatus==='insufficient'" class="report-warn">{{t('research.report.insufficient')}}</p>
   <p v-if="snapshot.protocol?.subject" class="report-note">{{t('research.report.subject',{title:snapshot.protocol.subject.title})}}</p>
-  <div v-if="reportSummary" class="report-summary"><span class="summary-label">{{t('research.report.summary')}}</span><p>{{reportSummary}}</p></div>
-  <div v-else class="report-text"><MarkdownText :text="snapshot.report.text" /></div>
+  <div v-if="reportSummary" class="report-summary" data-phase-id="report-summary"><span class="summary-label">{{t('research.report.summary')}}</span><div class="report-summary-text"><MarkdownText :text="withRecordLinks(reportSummary)" /></div></div>
+  <details v-if="reportSummary" open class="report-full" data-testid="report-full" data-phase-id="report-conclusion"><summary><span class="report-full-title">{{t('research.report.full')}}</span><UiIcon class="report-full-chevron" name="chevron-down" :size="14" /></summary><div class="report-full-body report-text"><MarkdownText :text="withRecordLinks(snapshot.report.text)" /></div></details>
+  <div v-else class="report-full-body report-text" data-phase-id="report-conclusion"><MarkdownText :text="withRecordLinks(snapshot.report.text)" /></div>
   <!-- v2辩论：冻结命题与候选；处置指向候选并绑定决定性依据主张 -->
   <div v-if="snapshot.report.decision?.required" class="report-decision" data-testid="report-decision">
    <span class="decision-chip-label">{{t('research.report.decision')}}</span>
@@ -335,23 +363,17 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
     </p>
    </div>
   </div>
-  <ul v-if="snapshot.report.limitations.length" class="report-limits"><li v-for="(item,index) in snapshot.report.limitations" :key="index">{{item}}</li></ul>
-  <details v-if="reportSummary" open class="tool-card report-full" data-testid="report-full"><summary>{{t('research.report.full')}}<UiIcon class="tool-chevron" name="chevron-right" :size="14" /></summary><div class="tool-card-content report-text"><MarkdownText :text="snapshot.report.text" /></div></details>
+  <details v-if="snapshot.report.limitations.length" class="tool-card report-limits-card" data-testid="report-limits"><summary>{{t('research.report.limitations',{count:snapshot.report.limitations.length})}}<UiIcon class="tool-chevron" name="chevron-right" :size="14" /></summary><div class="tool-card-content"><ul class="report-limits"><li v-for="(item,index) in snapshot.report.limitations" :key="index"><MarkdownText :text="withRecordLinks(item)" /></li></ul></div></details>
   <footer v-if="status==='succeeded'" class="report-footer">
-   <div class="research-actions">
-    <button class="btn btn-solid" type="button" :disabled="busy" @click="emit('continue')">{{t('research.continue')}}</button>
-    <button class="btn" type="button" :disabled="busy" @click="startReview()">{{t('research.juryReview')}}</button>
-    <button class="btn" type="button" :disabled="busy" data-testid="objection-conclusion" :aria-expanded="objectionOpen==='conclusion'" @click="openObjection('conclusion')">{{t('research.objection.targetConclusionAction')}}</button>
-    <button v-if="handoffPrefill" class="btn" type="button" :disabled="busy" @click="emit('handoff',handoffPrefill)">{{t('research.handoff.action')}}</button>
+   <div class="research-actions report-footer-actions">
+    <button class="report-action-btn report-action-primary" type="button" :disabled="busy" @click="emit('continue')">{{t('research.continue')}}</button>
+    <button class="report-action-btn" type="button" :disabled="busy" @click="startReview()">{{t('research.juryReview')}}</button>
+    <button class="report-action-btn" type="button" :disabled="busy" data-testid="objection-conclusion" :aria-expanded="objectionOpen==='conclusion'" @click="openObjection('conclusion')">{{t('research.objection.targetConclusionAction')}}</button>
+    <button v-if="handoffPrefill" class="report-action-btn" type="button" :disabled="busy" @click="emit('handoff',handoffPrefill)">{{t('research.handoff.action')}}</button>
    </div>
    <ResearchObjectionForm v-if="objectionOpen==='conclusion'" v-model="objectionText" target="conclusion" :running="false" :busy="objectionBusy" :error="objectionError" @submit="submitObjection" @cancel="closeObjection" />
   </footer>
  </section>
- <nav v-if="nav.length" ref="navEl" class="phase-nav" :class="{pinned:navPinned}" :aria-label="t('research.nav.label')">
-  <button v-for="item in nav" :key="item.id" type="button" class="phase-nav-chip" :class="{active:navActive===item.id}" :data-state="item.status" @click="navActive=item.id;scrollToAnchor(item.id)">
-   <span class="nav-dot"></span>{{item.label}}
-  </button>
- </nav>
  <template v-if="!snapshot?.report">
   <p class="research-note">{{t('research.batchNote')}}</p>
   <div v-if="objective" class="research-objective"><span class="obj-label">{{t('research.objective')}}</span><div class="obj-text">{{objective}}</div></div>
@@ -377,7 +399,7 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
   <template v-if="!phase.sealed&&phase.output">
    <p v-if="speechSummary(phase.output)" class="speech-summary">{{speechSummary(phase.output)}}</p>
    <details class="tool-card"><summary>{{t('research.speech.full')}}<UiIcon class="tool-chevron" name="chevron-right" :size="14" /></summary>
-    <div class="tool-card-content turn-body"><MarkdownText :text="phase.output.text" /></div>
+    <div class="tool-card-content turn-body"><MarkdownText :text="withRecordLinks(phase.output.text)" /></div>
    </details>
    <p v-if="phase.output.verdict" class="verdict-line">{{t('research.speech.verdict')}} · {{votes[phase.output.verdict]}}</p>
    <details v-if="phase.output.claims.length" class="tool-card">
@@ -492,11 +514,14 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
 .research-objective .obj-text{padding:10px 16px;border-radius:18px;background:light-dark(#e8f3ff,#213247);color:light-dark(#163354,#e0edff);white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-ui-base);line-height:1.6}
 /* 阶段导航：横向可点chip，点击滚动到对应发言卡；滚过原位后吸顶悬浮（毛玻璃，吸顶后加发丝线），
    当前停留的胶囊以颜色深浅标识（提亮+填充），执行状态仍由圆点表达。 */
-.phase-nav{position:sticky;top:0;z-index:6;display:flex;gap:6px;flex-wrap:wrap;padding:8px 0;margin:-8px 0;background:color-mix(in srgb,var(--bg) 82%,transparent);backdrop-filter:blur(16px) saturate(1.35);border-bottom:1px solid transparent}
+.phase-nav{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 0;margin:-8px 0 2px;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(16px) saturate(1.35);border-bottom:1px solid transparent}
 .phase-nav.pinned{border-bottom-color:var(--border)}
-.phase-nav-chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--border);border-radius:999px;background:var(--bg-card);font-size:var(--text-ui-sm);color:var(--fg-subtle);cursor:pointer;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.phase-nav-chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--border);border-radius:999px;background:var(--bg-card);font-size:var(--text-ui-sm);color:var(--fg-subtle);cursor:pointer;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;transition:border-color .15s,background-color .15s,color .15s}
 .phase-nav-chip:hover{color:var(--fg);border-color:var(--border-hover)}
 .phase-nav-chip.active{color:var(--fg);border-color:var(--border-hover);background:var(--hover);font-weight:500}
+.phase-nav-report{color:var(--fg);border-color:color-mix(in srgb,var(--color-icon-blue,#508de0) 30%,var(--border));background:color-mix(in srgb,var(--color-icon-blue,#508de0) 8%,var(--bg-card))}
+.phase-nav-report.active,.phase-nav-report:hover{border-color:color-mix(in srgb,var(--color-icon-blue,#508de0) 55%,transparent);background:color-mix(in srgb,var(--color-icon-blue,#508de0) 16%,var(--bg-card))}
+.nav-sep{width:1px;height:14px;background:var(--border);margin:0 2px;flex:none}
 .phase-nav-chip .nav-dot{width:6px;height:6px;border-radius:50%;background:var(--fg-subtlest);flex:none}
 .phase-nav-chip[data-state="running"] .nav-dot{background:var(--success)}
 .phase-nav-chip[data-state="succeeded"] .nav-dot{background:var(--color-icon-blue,#508de0)}
@@ -515,18 +540,41 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
 .report-condition[data-state="blocked"] strong{color:var(--warning)}
 .report-meta{color:var(--fg-subtle);font-size:var(--text-ui-sm)}
 .report-warn{font-size:var(--text-ui-sm);line-height:1.6;color:var(--warning);border-left:2px solid var(--warning);padding-left:10px}
-.report-summary{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border-left:2px solid var(--color-icon-blue,#508de0);background:var(--color-surface);border-radius:var(--radius-s)}
-.report-summary .summary-label{font-size:var(--text-ui-xs);color:var(--fg-subtlest)}
-.report-summary p{margin:0;font-size:var(--text-ui-base);line-height:1.7}
-.report-full summary{min-height:28px}
-.report-text{font-size:var(--text-ui-base);line-height:1.8;color:var(--fg)}
+.report-summary{display:flex;flex-direction:column;gap:6px;padding:12px 14px;border-left:3px solid var(--color-icon-blue,#508de0);background:color-mix(in srgb,var(--color-icon-blue,#508de0) 6%,var(--color-surface));border-radius:8px}
+.report-summary .summary-label{font-size:var(--text-ui-xs);font-weight:600;letter-spacing:.02em;color:var(--color-icon-blue,#508de0)}
+.report-summary-text{font-size:var(--text-ui-base);line-height:1.75;color:var(--fg)}
+.report-summary-text :deep(p){margin:0}
+/* 站内研究记录短 ID 跳转徽章（点击平滑定位至对应研究资料并高亮） */
+.research-flow :deep(a[href^="#prism-record:"]){display:inline-flex;align-items:center;padding:0 5px;margin:0 1px;border-radius:5px;border:1px solid color-mix(in srgb,var(--color-icon-blue,#508de0) 32%,transparent);background:color-mix(in srgb,var(--color-icon-blue,#508de0) 11%,transparent);color:var(--color-icon-blue,#508de0);font:500 12px/1.55 var(--font-mono,monospace);text-decoration:none;vertical-align:baseline;transition:background-color .12s,border-color .12s}
+.research-flow :deep(a[href^="#prism-record:"]:hover){background:color-mix(in srgb,var(--color-icon-blue,#508de0) 20%,transparent);border-color:color-mix(in srgb,var(--color-icon-blue,#508de0) 58%,transparent)}
+/* 完整结论：独立正文阅读区，舒展行距与段落呼吸感，不再套工具日志小灰框 */
+.report-full{border:1px solid color-mix(in srgb,var(--border) 75%,transparent);border-radius:10px;background:var(--bg-input);overflow:hidden}
+.report-full>summary{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 16px;list-style:none;cursor:pointer;user-select:none;color:var(--fg-subtle);font-size:var(--text-ui-sm);font-weight:600;border-bottom:1px solid transparent;transition:background-color .15s,color .15s}
+.report-full>summary::-webkit-details-marker{display:none}
+.report-full>summary:hover{background:color-mix(in srgb,var(--fg) 3%,transparent);color:var(--fg)}
+.report-full[open]>summary{border-bottom-color:color-mix(in srgb,var(--border) 60%,transparent);color:var(--fg)}
+.report-full-chevron{flex:none;color:var(--fg-subtlest);transition:transform .2s cubic-bezier(.2,.8,.2,1)}
+.report-full:not([open]) .report-full-chevron{transform:rotate(-90deg)}
+.report-full-body{padding:16px 20px}
+.report-text{font-size:var(--conversation-font-size,15px);line-height:1.85;color:var(--fg);letter-spacing:.01em;overflow-wrap:anywhere}
+.report-text :deep(p){margin:0 0 1em}
+.report-text :deep(p:last-child){margin-bottom:0}
+.report-text :deep(h1),.report-text :deep(h2),.report-text :deep(h3),.report-text :deep(h4){margin:1.35em 0 .55em;color:var(--fg);font-weight:650;line-height:1.4}
+.report-text :deep(h1:first-child),.report-text :deep(h2:first-child),.report-text :deep(h3:first-child),.report-text :deep(h4:first-child){margin-top:0}
+.report-text :deep(ul),.report-text :deep(ol){margin:0 0 1em;padding-left:1.4em;display:flex;flex-direction:column;gap:.45em}
+.report-text :deep(li){line-height:1.8}
+.report-text :deep(strong){color:var(--fg);font-weight:650}
+.report-text :deep(blockquote){margin:.9em 0;padding:8px 14px;border-left:3px solid var(--border-hover);background:color-mix(in srgb,var(--fg) 3%,transparent);border-radius:0 6px 6px 0;color:var(--fg-subtle)}
+.report-text :deep(hr){border:0;border-top:1px solid var(--border);margin:1.25em 0}
+.report-limits-card summary{color:var(--fg-subtle);font-size:var(--text-ui-sm)}
 .research-votes{display:flex;flex-wrap:wrap;gap:8px;margin:0}
 .research-votes .vote{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;border:1px solid var(--border);border-radius:999px;font-size:var(--text-ui-sm);color:var(--fg-subtle)}
 .research-votes dt,.research-votes dd{margin:0}
 .research-votes dd{font-weight:600;color:var(--fg)}
 .research-votes .vote-majority{color:var(--fg);border-color:var(--color-icon-blue,#508de0);background:var(--color-surface);font-weight:600}
 .report-note{color:var(--fg-subtlest);font-size:var(--text-ui-xs)}
-.report-limits{margin:0;padding-left:18px;color:var(--fg-subtle);font-size:var(--text-ui-sm);line-height:1.7;display:flex;flex-direction:column;gap:4px}
+.report-limits{margin:0;padding-left:18px;color:var(--fg-subtle);font-size:var(--text-ui-sm);line-height:1.75;display:flex;flex-direction:column;gap:6px}
+.report-limits :deep(p){margin:0}
 /* v2决策与评审块：命题/候选/处置与逐项标准，沿用 chip 标签 + 卡内分组排版。 */
 .decision-chip-label{display:inline-flex;align-items:center;height:22px;padding:0 9px;border:1px solid var(--border);border-radius:999px;font-size:var(--text-ui-xs);color:var(--fg-subtle);align-self:flex-start}
 .report-decision{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-s);background:var(--color-surface)}
@@ -555,8 +603,13 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
 .blocker-reviews p,.blocker-review blockquote{margin:0}
 .blocker-review{border-top:1px solid var(--border);padding-top:8px}
 .blocker-review blockquote{border-left:2px solid var(--border);padding-left:10px;color:var(--fg-subtle)}
-.report-footer{display:grid;gap:8px;border-top:1px solid var(--border);padding-top:12px}
-.report-footer .btn{white-space:normal}
+.report-footer{display:grid;gap:10px;border-top:1px solid color-mix(in srgb,var(--border) 75%,transparent);padding-top:14px}
+.report-footer-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.report-action-btn{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 13px;border:1px solid var(--border);border-radius:999px;background:var(--bg-input);color:var(--fg-subtle);font-size:var(--text-ui-sm);font-weight:500;cursor:pointer;white-space:normal;transition:border-color .15s,background-color .15s,color .15s}
+.report-action-btn:hover:not(:disabled){border-color:var(--border-hover);background:var(--hover);color:var(--fg)}
+.report-action-btn:disabled{opacity:.5;cursor:not-allowed}
+.report-action-primary{border-color:color-mix(in srgb,var(--color-icon-blue,#508de0) 42%,transparent);background:color-mix(in srgb,var(--color-icon-blue,#508de0) 14%,transparent);color:var(--color-icon-blue,#508de0)}
+.report-action-primary:hover:not(:disabled){border-color:color-mix(in srgb,var(--color-icon-blue,#508de0) 65%,transparent);background:color-mix(in srgb,var(--color-icon-blue,#508de0) 22%,transparent);color:var(--color-icon-blue,#508de0)}
 .claim-objection{margin-top:2px}
 .report-objections{display:flex;flex-direction:column;gap:8px}
 .objection-item{display:flex;flex-direction:column;gap:4px;padding:8px 0;border-top:1px solid var(--border)}

@@ -184,6 +184,39 @@ function reviewAssistantReply(text:string){
  revealJuryField('criteria');
  if(truncated)toast(t('research.review.replyTruncated'),{variant:'warning'});
 }
+// 辩论/评审 ＋ 菜单点击近期会话：提取其报告或最近答复作为静态文本填入共同资料/参考依据（不穿透会话隔离）。
+async function importSessionAsResearchSource(payload:{runId:string;title:string}){
+ if(busy.value)return;
+ try{
+  let excerpt='';
+  const meta=realRunMeta.value[payload.runId];
+  const label=payload.title.trim()||meta?.title?.trim()||meta?.objective?.trim().slice(0,40)||payload.runId.slice(0,8);
+  try{
+   const research=await v1<{report?:{summary?:string;text?:string}|null}>(`/api/v1/runs/${encodeURIComponent(payload.runId)}/research`);
+   if(research?.report){
+    const parts=[research.report.summary?.trim()??'',research.report.text?.trim()??''].filter((part,index,all)=>part&&all.indexOf(part)===index);
+    excerpt=parts.join('\n\n');
+   }
+  }catch{ /* 非研究 run 时走普通消息读取 */ }
+  if(!excerpt){
+   const page=await v1<{messages:Array<{authorType?:string;content?:{text?:string}}>}>(`/api/v1/runs/${encodeURIComponent(payload.runId)}/messages?limit=30`);
+   const lastReply=[...(page.messages??[])].reverse().find(m=>m.authorType==='agent'&&typeof m.content?.text==='string'&&m.content.text.trim());
+   excerpt=lastReply?.content?.text?.trim()??'';
+  }
+  if(!excerpt){toast('该会话暂无可导入的结论或答复',{variant:'warning'});return;}
+  const block=`【来源会话：${label}】\n${excerpt}`;
+  const current=researchSourceText.value.trim();
+  const separator=current?'\n\n':'';
+  const remaining=20_000-current.length-separator.length;
+  if(remaining<=20){toast('参考资料已达到 20,000 字符上限，请精简后再导入',{variant:'warning'});researchSetupReveal.value++;return;}
+  const truncated=block.length>remaining;
+  researchSourceText.value=current+separator+(truncated?block.slice(0,remaining):block);
+  researchSetupReveal.value++;
+  toast(truncated?`已导入「${label}」（已按剩余空间截取至 20,000 字符上限）`:`已导入「${label}」到${workMode.value==='jury'?'参考依据资料':'共同资料'}`,{variant:truncated?'warning':'success'});
+ }catch(e){
+  toast(e instanceof Error?e.message:'导入会话内容失败，原资料草稿已保留',{variant:'warning'});
+ }
+}
 // 展开研究设置并定位到第一个待填的评审字段（复核入口与提交校验共用）。
 function revealJuryField(field:'subject'|'criteria'){
  researchSetupReveal.value++;
@@ -1068,9 +1101,9 @@ onUnmounted(() => {
         :mode="workMode" :approval-mode="realSession && canStop?(realRunMeta[realSession.runId]?.approvalMode||projectApprovalMode):projectApprovalMode" :permission-saving="permissionSaving" :busy="busy || permissionSaving || realSession?.busy.value === true" :can-stop="canStop" :stopping="stopping"
         :submit-disabled="!realCanSubmit && !!binding" :project-id="projectId" :projects="projects.filter(p=>!p.archived)" :new-task="!realSession" :live-session="!!realSession?.isActive.value"
         :attachments="composerAttachments" :attachment-uploading="attachmentUploading" :vision-supported="composerVision"
-        :app-commands="appSlashCommands" :skills="slashSkills" :file-provider="composerFileProvider" :history-entries="promptHistoryEntries" :sessions="workMode==='ordinary'?composerSessions:[]"
+        :app-commands="appSlashCommands" :skills="slashSkills" :file-provider="composerFileProvider" :history-entries="promptHistoryEntries" :sessions="composerSessions"
         @change-approval-mode="changeApprovalMode" @modal-change="sidebarModalOpen=$event" @select-project="selectWorkspaceProject" @create-project="openCreateProject" @submit="submitCurrent" @queue="enqueueCurrent" @stop="stopRun" @open-files="openFiles" @open-settings="openSettings('models')"
-        @add-files="addComposerFiles" @remove-attachment="removeComposerAttachment"
+        @add-files="addComposerFiles" @remove-attachment="removeComposerAttachment" @import-session-source="importSessionAsResearchSource"
       >
         <template v-if="realSession" #dock><UsageStatusBar :session="realSession" :mode="statusbarMode" :compact-busy="compactBusy" :compact-notice="compactNotice" @compact="compactCurrent" @toggle-mode="statusbarMode = statusbarMode === 'detailed' ? 'compact' : 'detailed'" /></template>
       </TaskComposer>

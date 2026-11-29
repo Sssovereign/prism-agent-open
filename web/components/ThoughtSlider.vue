@@ -38,8 +38,9 @@ const isMax = computed(() => sliderFilled.value && currentIndex.value === props.
 // 与上游一致：填充宽度含半枚钮，让首尾档位的圆钮/圆点/点击坐标完全对齐
 const fillWidth = computed(() => (sliderFilled.value ? `calc(14px + (100% - 28px) * ${sliderProgress.value / 100})` : '0'));
 const thumbLeft = computed(() => `calc((100% - 28px) * ${sliderProgress.value / 100})`);
-// 模型或档位目录变化时只重置视觉层，避免跨模型补间（上游用同样的 key 思路）
-const visualKey = computed(() => `${props.value}:${props.levels.map(level => level.value).join('|')}`);
+// 仅在档位目录变化（跨模型切换）时重置视觉层，避免跨模型误补间；同模型内切档保留 DOM 让滑块/填充/渐变平滑过渡。
+const visualKey = computed(() => props.levels.map(level => level.value).join('|'));
+const pressing = ref(false);
 
 // 固定种子避免重渲染重新随机，让最高档气泡错峰流动（上游 EFFORT_BUBBLES 原样移植）
 const BUBBLES = [
@@ -98,12 +99,12 @@ function onKeyUp(event: KeyboardEvent) {
       <span class="thought-heading-value"><RollingLabel :label="currentLabel" /></span>
       <kbd v-if="shortcut" class="thought-kbd">{{ shortcut }}</kbd>
     </div>
-    <div v-if="levels.length > 1" class="composer-thought-slider" :data-disabled="sliderDisabled">
+    <div v-if="levels.length > 1" class="composer-thought-slider" :data-disabled="sliderDisabled" :data-pressing="pressing">
       <div :key="visualKey" aria-hidden="true" class="slider-visual">
         <div class="thought-track" :data-progress="sliderFilled ? sliderProgress : 0">
           <div class="thought-track-border"></div>
           <div class="thought-fill" :data-max="isMax" :data-highspeed="highspeed" :style="{ width: fillWidth }">
-            <div v-if="isMax" class="thought-bubbles">
+            <div class="thought-bubbles" :data-active="isMax">
               <span v-for="(bubble, index) in bubbles" :key="index" class="thought-bubble" :style="{ top: `${bubble.top}px`, animationDuration: `${bubble.duration}s`, animationDelay: `${bubble.delay}s` }">
                 <span :style="{ width: `${bubble.size}px`, height: `${bubble.size}px` }"></span>
               </span>
@@ -113,7 +114,7 @@ function onKeyUp(event: KeyboardEvent) {
         <div class="thought-stops">
           <span v-for="level in levels" :key="level.value" class="thought-stop" :data-filled="sliderFilled && levels.indexOf(level) <= currentIndex" :data-hovered="!sliderDisabled && hoveredStop === `${value}:${level.value}`"></span>
         </div>
-        <div class="thought-thumb" :style="{ left: thumbLeft }"></div>
+        <div class="thought-thumb" :data-max="isMax" :style="{ left: thumbLeft }"></div>
       </div>
       <input
         type="range"
@@ -125,13 +126,14 @@ function onKeyUp(event: KeyboardEvent) {
         :aria-label="label"
         :aria-valuetext="currentLabel"
         class="thought-range"
-        @pointerdown="sliderDisabled && $event.preventDefault()"
-        @pointerleave="hoveredStop = null"
+        @pointerdown="sliderDisabled ? $event.preventDefault() : (pressing = true)"
+        @pointercancel="pressing = false"
+        @pointerleave="hoveredStop = null; pressing = false"
         @pointermove="onPointerMove"
         @click.stop
         @keydown="onKeyDown"
         @keyup="onKeyUp"
-        @pointerup="selectSliderValue(Number(($event.currentTarget as HTMLInputElement).value))"
+        @pointerup="pressing = false; selectSliderValue(Number(($event.currentTarget as HTMLInputElement).value))"
         @input="selectSliderValue(Number(($event.currentTarget as HTMLInputElement).value))"
       />
     </div>
@@ -153,20 +155,25 @@ function onKeyUp(event: KeyboardEvent) {
 .slider-visual { position: absolute; inset: 0; pointer-events: none; }
 .thought-track { position: absolute; inset-inline: 0; top: 4px; height: 24px; overflow: hidden; border-radius: 9999px; background: color-mix(in srgb, var(--fg) 10%, transparent); }
 .thought-track-border { position: absolute; inset: 0; border-radius: inherit; border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent); }
-.thought-fill { position: absolute; inset-block: 0; left: 0; overflow: hidden; border-radius: 9999px; background: var(--success); transition: width 120ms ease-out; }
-.thought-fill::before { content: ""; position: absolute; inset: 0; border-radius: inherit; opacity: 0; transition: opacity 200ms ease-out; background: linear-gradient(270deg in oklch shorter hue, var(--composer-thought-max-accent) 0%, var(--success) 100%); }
+.thought-fill { position: absolute; inset-block: 0; left: 0; overflow: hidden; border-radius: 9999px; background: var(--success); transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), background-color 220ms ease; will-change: width; }
+.thought-fill::before { content: ""; position: absolute; inset: 0; border-radius: inherit; opacity: 0; transition: opacity 280ms ease-out; background: linear-gradient(270deg in oklch shorter hue, var(--composer-thought-max-accent) 0%, var(--success) 100%); }
 .thought-fill[data-highspeed="true"] { background: var(--composer-thought-max-accent); }
 .thought-fill[data-highspeed="true"]::before { background: linear-gradient(90deg in oklab, var(--composer-thought-max-accent) 0%, var(--composer-thought-highspeed-accent) 100%); }
 .thought-fill[data-max="true"]::before { opacity: 1; }
-.thought-bubbles { position: absolute; inset: 0; }
-.thought-bubble { position: absolute; inset-inline: 0; opacity: 0; animation: thought-bubble-flow linear infinite; }
+.thought-bubbles { position: absolute; inset: 0; opacity: 0; transition: opacity 320ms ease; }
+.thought-bubbles[data-active="true"] { opacity: 1; }
+.thought-bubble { position: absolute; inset-inline: 0; opacity: 0; animation: thought-bubble-flow linear infinite; animation-play-state: paused; }
+.thought-bubbles[data-active="true"] .thought-bubble { animation-play-state: running; }
 .thought-bubble > span { display: block; border-radius: 9999px; background: #fff; }
-@keyframes thought-bubble-flow { 0% { transform: translateX(104%); opacity: 0; } 15%, 80% { opacity: 0.4; } 100% { transform: translateX(-4%); opacity: 0; } }
+@keyframes thought-bubble-flow { 0% { transform: translateX(104%); opacity: 0; } 15%, 80% { opacity: 0.45; } 100% { transform: translateX(-4%); opacity: 0; } }
 .thought-stops { position: absolute; inset-inline: 14px; inset-block: 0; display: flex; align-items: center; justify-content: space-between; }
-.thought-stop { width: 4px; height: 4px; flex: none; border-radius: 9999px; background: var(--fg-subtlest); scale: 1; transition: scale 120ms ease-out, opacity 120ms ease-out; }
-.thought-stop[data-filled="true"] { background: #fff; opacity: 0.3; }
+.thought-stop { width: 4px; height: 4px; flex: none; border-radius: 9999px; background: var(--fg-subtlest); scale: 1; transition: scale 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease-out, background-color 180ms ease; }
+.thought-stop[data-filled="true"] { background: #fff; opacity: 0.35; }
 .thought-stop[data-hovered="true"] { scale: 1.75; opacity: 1; }
-.thought-thumb { position: absolute; top: 2px; width: 28px; height: 28px; border-radius: 9999px; background: var(--composer-thought-slider-thumb); box-shadow: 0 1px 2px rgb(0 0 0 / 0.05); transition: left 120ms ease-out; }
+.thought-thumb { position: absolute; top: 2px; width: 28px; height: 28px; border-radius: 9999px; background: var(--composer-thought-slider-thumb); box-shadow: 0 1px 3px rgb(0 0 0 / 0.16), 0 0 0 1px rgb(0 0 0 / 0.04); transition: left 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease; will-change: left, transform; }
+.composer-thought-slider:not([data-disabled="true"]):hover .thought-thumb { box-shadow: 0 2px 6px rgb(0 0 0 / 0.2), 0 0 0 1px rgb(0 0 0 / 0.06); }
+.composer-thought-slider[data-pressing="true"] .thought-thumb { transform: scale(1.08); box-shadow: 0 3px 10px rgb(0 0 0 / 0.24), 0 0 0 2px color-mix(in srgb, var(--composer-thought-max-accent) 24%, transparent); }
+.thought-thumb[data-max="true"] { box-shadow: 0 2px 8px color-mix(in srgb, var(--composer-thought-max-accent) 32%, rgb(0 0 0 / 0.18)); }
 /* 原生滑块尺寸与可视滑块一致，确保首尾档位及点击/拖动坐标对齐（上游同款） */
 .thought-range { position: absolute; inset: 0; margin: 0; height: 32px; width: 100%; cursor: pointer; appearance: none; background: transparent; outline: none; }
 .thought-range[aria-disabled="true"] { cursor: default; }
@@ -175,9 +182,15 @@ function onKeyUp(event: KeyboardEvent) {
 .thought-range::-moz-range-track { height: 32px; background: transparent; }
 .thought-range::-moz-range-thumb { width: 28px; height: 28px; border: 0; border-radius: 50%; background: transparent; }
 .thought-range::-moz-range-progress { background: transparent; }
+:global([data-reduce-motion=true]) .thought-bubbles { display: none; }
+:global([data-reduce-motion=true]) .thought-bubble { animation: none; }
+:global([data-reduce-motion=true]) .thought-stop,
+:global([data-reduce-motion=true]) .thought-thumb,
+:global([data-reduce-motion=true]) .thought-fill,
+:global([data-reduce-motion=true]) .thought-fill::before { transition: none; }
 @media (prefers-reduced-motion: reduce) {
   .thought-bubbles { display: none; }
   .thought-bubble { animation: none; }
-  .thought-stop, .thought-thumb, .thought-fill, .thought-fill::before { transition: none; }
+  .thought-stop, .thought-thumb, .thought-fill, .thought-fill::before, .thought-bubbles { transition: none; }
 }
 </style>

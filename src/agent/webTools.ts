@@ -1,4 +1,5 @@
 import { request as httpsRequest } from 'node:https';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { ApiError } from '../../contracts/errors.js';
 import { createWebSearcher, parseSearchHttpResponse, type SearchHttpRequest } from './searchProviders.js';
 import type { EnabledSearchProvider } from '../../contracts/search.js';
@@ -195,16 +196,18 @@ export async function fetchUrlText(rawUrl: string, opts: { fresh?: boolean } = {
     const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS + 5_000);
     try {
         const response = await boundedFetchPage(url, 0, [url.href], controller.signal);
-        const contentType = (response.headers.get('content-type') ?? 'application/octet-stream').split(';')[0]!.trim();
+        const rawContentType = response.headers.get('content-type') ?? 'application/octet-stream';
+        const contentType = rawContentType.split(';')[0]!.trim().toLowerCase();
+        const body = decompressResponseBytes(response.bytes, response.headers.get('content-encoding'), MAX_FETCH_BYTES);
         let title: string | null = null;
         let text: string;
         if (contentType === 'text/html' || contentType === 'application/xhtml+xml') {
-            const extracted = extractHtmlText(response.bytes.toString('utf8'));
+            const extracted = extractHtmlText(decodeResponseText(body, rawContentType, true));
             title = extracted.title;
             text = extracted.text;
         }
-        else if (/^(text\/|application\/(json|xml|javascript|x-www-form-urlencoded))/.test(contentType) || contentType === 'application/octet-stream' && looksLikeText(response.bytes)) {
-            text = response.bytes.toString('utf8');
+        else if (/^(text\/|application\/(json|xml|javascript|x-www-form-urlencoded))/.test(contentType) || contentType === 'application/octet-stream' && looksLikeText(body)) {
+            text = decodeResponseText(body, rawContentType, false);
         }
         else {
             throw new ApiError('VALIDATION_FAILED', `不支持的响应类型（${contentType}），仅抓取文本类内容`);
@@ -238,6 +241,71 @@ export async function fetchUrlText(rawUrl: string, opts: { fresh?: boolean } = {
 function looksLikeText(bytes: Buffer): boolean {
     const sample = bytes.subarray(0, Math.min(bytes.length, 4096));
     return !sample.includes(0);
+}
+
+/** 限长解压常见 HTTP 压缩响应，避免服务端忽略请求头返回 gzip/br 时直接解出乱码，同时防解压炸弹。 */
+export function decompressResponseBytes(bytes: Buffer, contentEncoding: string | null, maxBytes: number): Buffer {
+    const encoding = (contentEncoding ?? '').split(',')[0]!.trim().toLowerCase();
+    if (!encoding || encoding === 'identity') return bytes;
+    try {
+        if (encoding === 'gzip' || encoding === 'x-gzip') return gunzipSync(bytes, { maxOutputLength: maxBytes });
+        if (encoding === 'deflate') return inflateSync(bytes, { maxOutputLength: maxBytes });
+        if (encoding === 'br') return brotliDecompressSync(bytes, { maxOutputLength: maxBytes });
+        return bytes;
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ERR_BUFFER_TOO_LARGE') throw new ApiError('INPUT_TOO_LARGE', `解压后响应超过 ${(maxBytes / 1024 / 1024).toFixed(0)}MiB 上限`);
+        return bytes;
+    }
+}
+
+function normalizeCharset(raw: string | null | undefined): string | null {
+    if (!raw) return null;
+    const cleaned = raw.trim().replace(/^["']|["']$/g, '').toLowerCase();
+    if (!cleaned) return null;
+    if (/^(gb2312|gb_2312|gb_2312-80|gbk|x-gbk|csgb2312|gb18030)$/.test(cleaned)) return 'gb18030';
+    if (/^utf-?8$/.test(cleaned)) return 'utf-8';
+    return cleaned;
+}
+
+function detectHtmlMetaCharset(bytes: Buffer): string | null {
+    const head = bytes.subarray(0, Math.min(bytes.length, 4096)).toString('latin1');
+    const direct = /<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i.exec(head);
+    if (direct?.[1]) return normalizeCharset(direct[1]);
+    const equiv = /<meta[^>]+http-equiv\s*=\s*["']?content-type["']?[^>]+content\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)/i.exec(head);
+    if (equiv?.[1]) return normalizeCharset(equiv[1]);
+    return null;
+}
+
+function tryDecode(bytes: Buffer, label: string, fatal = false): string | null {
+    try { return new TextDecoder(label, { fatal }).decode(bytes); }
+    catch { return null; }
+}
+
+function replacementCount(text: string): number {
+    let count = 0;
+    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 0xfffd) count++;
+    return count;
+}
+
+/** 网页文本解码：BOM → HTTP Content-Type charset → HTML meta charset → UTF-8 严格失败时回退 GB18030。 */
+export function decodeResponseText(bytes: Buffer, contentTypeHeader: string, isHtml: boolean): string {
+    if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return new TextDecoder('utf-8').decode(bytes);
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+    if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+
+    const headerMatch = /charset\s*=\s*([^;\s]+)/i.exec(contentTypeHeader);
+    const declared = normalizeCharset(headerMatch?.[1]) ?? (isHtml ? detectHtmlMetaCharset(bytes) : null);
+    if (declared && declared !== 'utf-8') {
+        const decoded = tryDecode(bytes, declared, false);
+        if (decoded !== null) return decoded;
+    }
+    const strictUtf8 = tryDecode(bytes, 'utf-8', true);
+    if (strictUtf8 !== null) return strictUtf8;
+    const looseUtf8 = new TextDecoder('utf-8').decode(bytes);
+    const gbk = tryDecode(bytes, 'gb18030', false);
+    if (gbk !== null && replacementCount(gbk) < replacementCount(looseUtf8)) return gbk;
+    return looseUtf8;
 }
 
 // —— 搜索 ——

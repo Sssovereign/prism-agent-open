@@ -59,6 +59,8 @@ const PATH_WHITELIST = new Set([
   'web/vendor/dsh/provenance.json',          // R94：历史追溯路径，仅文档性质
   'scripts/installer/build-desktop.mjs',     // provenance 脱敏逻辑的 /Users/ 字面量
   'src/agent/memoryLifecycle.ts',            // 记忆私钥清洗正则
+  'src/agent/research.ts',                   // 被评对象导入防私钥正则字面量
+  'tests/research-routes.test.ts',           // 合成私钥头占位测试值（无真实密钥）
   'scripts/release/sync-open-source.mjs',    // 本脚本自身的匹配模式
 ]);
 const offenders = [];

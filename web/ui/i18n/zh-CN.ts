@@ -564,6 +564,7 @@ export const zhCN: Record<string, string> = {
     'research.report.complete': '流程完成',
     'research.report.summary': '摘要',
     'research.report.full': '完整结论',
+    'research.report.limitations': '局限与注意事项（{count} 条）',
     'research.report.copy': '复制结论',
     'research.review.sourceLabel': '本次为独立复核，来源：',
     'research.review.openSource': '查看原研究',

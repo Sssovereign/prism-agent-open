@@ -78,6 +78,7 @@ const emit = defineEmits<{
   (e: 'open-files'): void;
   (e: 'add-files', files: File[]): void;
   (e: 'remove-attachment', id: string): void;
+  (e: 'import-session-source', payload: { runId: string; title: string }): void;
 }>();
 
 const box = ref<HTMLTextAreaElement>();
@@ -304,7 +305,11 @@ function onAddMenuOpen(open:boolean){
  const text=props.objective;addMenuSelection={text,start:box.value?.selectionStart??text.length,end:box.value?.selectionEnd??text.length};
  closePanel(getPromptInputTriggerSignature(activeTrigger.value));
 }
-function insertFromAddMenu(payload:{text:string;kind:'file'|'command'|'skill'|'session';path?:string}){
+function insertFromAddMenu(payload:{text:string;kind:'file'|'command'|'skill'|'session';path?:string;sessionId?:string;title?:string}){
+ if(props.mode!=='ordinary'&&payload.kind==='session'&&payload.sessionId){
+  emit('import-session-source',{runId:payload.sessionId,title:payload.title??''});
+  return;
+ }
  const saved=addMenuSelection;if(!saved||saved.text!==props.objective)return;
  const before=saved.text.slice(0,saved.start),after=saved.text.slice(saved.end);
  let result:{text:string;cursorOffset:number};

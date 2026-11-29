@@ -154,7 +154,10 @@ function place() {
   const edge = viewportEdges();
   const width = Math.min(288, Math.max(0, edge.right - edge.left));
   menu.style.width=`${width}px`;
+  // 测量前先解除旧 maxHeight，防止切供应商/新增思考强度区时 .composer-model-list 被旧高度压扁成 0px 后 scrollHeight 自锁。
+  menu.style.maxHeight='none';
   const fitted=popupLayout(rect,{left:edge.left-12,top:edge.top-12,width:edge.right-edge.left+24,height:edge.bottom-edge.top+24},{width,height:menu.scrollHeight+2,maxHeight:480,padding:12});
+  menu.style.maxHeight=`${fitted.maxHeight}px`;
   position.value={width:`${fitted.width}px`,maxHeight:`${fitted.maxHeight}px`,left:`${fitted.left}px`,top:`${fitted.top}px`};
   positioned.value = true;
   if (subOpen.value) placeSub();
@@ -169,8 +172,10 @@ function placeSub() {
   const edge = viewportEdges();
   const width=Math.min(288,Math.max(0,edge.right-edge.left));
   sub.style.width=`${width}px`;
+  sub.style.maxHeight='none';
   const maxHeight=Math.max(0,edge.bottom-edge.top);
   const height=Math.min(sub.scrollHeight+2,maxHeight);
+  sub.style.maxHeight=`${maxHeight}px`;
   const rightSpace=edge.right-rect.right-4,leftSpace=rect.left-edge.left-4;
   stackedSub.value=Math.max(rightSpace,leftSpace)<width;
   const left=stackedSub.value?rect.left:rightSpace>=width?rect.right+4:rect.left-4-width;
@@ -187,6 +192,8 @@ async function show() {
   document.dispatchEvent(new CustomEvent('composer-picker-open', { detail: id }));
   positioned.value = false;
   subPositioned.value = false;
+  position.value = {};
+  subPosition.value = {};
   openWidth.value = trigger.value?.offsetWidth ?? 0;
   open.value = true;
   emit('open-change', true);

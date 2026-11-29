@@ -23,7 +23,7 @@ const props=defineProps<{
  sessions?:Array<{id:string;title:string;description?:string}>;
 }>();
 const emit=defineEmits<{
- (e:'open-change',open:boolean):void;(e:'attach'):void;(e:'insert',payload:{text:string;kind:'file'|'command'|'skill'|'session';path?:string}):void;(e:'toggle-skill',name:string):void;
+ (e:'open-change',open:boolean):void;(e:'attach'):void;(e:'insert',payload:{text:string;kind:'file'|'command'|'skill'|'session';path?:string;sessionId?:string;title?:string}):void;(e:'toggle-skill',name:string):void;
 }>();
 type Choice={id:string;label:string;kind:'image'|'command'|'file'|'skill'|'session';description?:string;icon?:string;value?:string;fileKind?:'file'|'directory';disabled?:boolean;disabledReason?:string;path?:string;selected?:boolean};
 const id=useId(),trigger=ref<HTMLButtonElement>(),panel=ref<HTMLElement>(),open=ref(false),positioned=ref(false),position=ref<CSSProperties>({}),selected=ref(-1),quick=ref<Choice[]>([]),files=ref<Choice[]>([]),loading=ref(false),error=ref(''),fileDir=ref('');
@@ -95,7 +95,7 @@ function choose(index:number){
  // 勾选模式（研究共同资料）：技能点击=切换分析方法选中态，不插入 $mention
  if(props.skillSelectable&&choice.kind==='skill'){close(props.filesOnly);emit('toggle-skill',choice.id.slice('skill:'.length));return;}
  // filesOnly（共同资料）选择后焦点归还触发按钮；普通菜单保持原状由 composer 接管焦点
- close(props.filesOnly);emit('insert',{text:choice.value!,kind:choice.kind,path:choice.path});
+ close(props.filesOnly);emit('insert',{text:choice.value!,kind:choice.kind,path:choice.path,...(choice.kind==='session'?{sessionId:choice.id.slice('session:'.length),title:choice.label}:{})});
 }
 function key(event:KeyboardEvent){
  if(event.isComposing)return;

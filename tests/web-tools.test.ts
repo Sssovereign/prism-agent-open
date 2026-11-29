@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { gzipSync } from 'node:zlib';
 import { buildProductApp } from '../src/app.js';
-import { extractHtmlText, fetchUrlText, clearFetchCache, normalizeQuoteText, type WebFetchToolResult } from '../src/agent/webTools.js';
+import { extractHtmlText, fetchUrlText, clearFetchCache, normalizeQuoteText, decodeResponseText, decompressResponseBytes, type WebFetchToolResult } from '../src/agent/webTools.js';
 import { getSearchSettings, setSearchProvider, setSearchCredential, clearSearchCredential, searchWebForUser } from '../src/agent/searchSettings.js';
 import { requiresApproval } from '../src/agent/approvalPolicy.js';
 import { TOOL_SPECS } from '../src/agent/toolExec.js';
@@ -48,6 +49,25 @@ test('webTools: normalizeQuoteText 分隔标点等价（2026-11-23实机：资�
     assert.equal(normalizeQuoteText('银行等防御性板块上涨').includes(normalizeQuoteText('银行等防御板块上涨')), false);
     // 终止标点不等价：句号↔问号是语气变化
     assert.equal(normalizeQuoteText('本周会企稳吗。').includes(normalizeQuoteText('本周会企稳吗？')), false);
+});
+
+test('webTools: decodeResponseText 识别 GBK/GB2312/未声明中文页与正常 UTF-8', () => {
+    // 央广网/新浪财经典型 GBK 字节："你好财经" = c4 e3 ba c3 b2 c6 be ad
+    const gbkBytes = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0xb2, 0xc6, 0xbe, 0xad]);
+    assert.equal(decodeResponseText(gbkBytes, 'text/html; charset=gbk', true), '你好财经');
+    const htmlWithMeta = Buffer.concat([Buffer.from('<html><head><meta charset="gb2312"><title>'), gbkBytes, Buffer.from('</title></head></html>')]);
+    assert.ok(decodeResponseText(htmlWithMeta, 'text/html', true).includes('你好财经'));
+    // 未声明 charset 的 GBK 字节流：严格 UTF-8 失败后自动回退 GB18030
+    assert.equal(decodeResponseText(gbkBytes, 'text/html', true), '你好财经');
+    // 正常 UTF-8 不误判
+    const utf8 = Buffer.from('上证指数收涨0.15%，成交15529亿元', 'utf8');
+    assert.equal(decodeResponseText(utf8, 'text/html', true), '上证指数收涨0.15%，成交15529亿元');
+});
+
+test('webTools: decompressResponseBytes 支持 gzip 且限制解压后体积', () => {
+    const gz = gzipSync(Buffer.from('央行公告原文', 'utf8'));
+    assert.equal(decompressResponseBytes(gz, 'gzip', 1024).toString('utf8'), '央行公告原文');
+    assert.throws(() => decompressResponseBytes(gz, 'gzip', 4), /上限/);
 });
 
 test('webTools: fetchUrlText 拒绝非https与内网地址', async () => {

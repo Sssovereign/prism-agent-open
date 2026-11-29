@@ -60,7 +60,7 @@ export function parseMarkdown(text:string):MarkdownNode[]{
   if(token.type==='softbreak'){target().push({text:'\n'});continue;}
   if(token.type==='hardbreak'||token.type==='hr'){target().push({tag:token.type==='hr'?'hr':'br'});continue;}
   if(token.nesting===1){const node:MarkdownNode={tag:tags.has(token.tag)?token.tag:'span',children:[]};
-   if(token.tag==='a'){const href=safeHref(String(token.attrGet('href')??''));node.attrs=href?{href,rel:'noopener noreferrer',target:'_blank'}:undefined; if(!href)node.tag='span';}
+   if(token.tag==='a'){const href=safeHref(String(token.attrGet('href')??''));node.attrs=href?(href.startsWith('#')?{href}:{href,rel:'noopener noreferrer',target:'_blank'}):undefined; if(!href)node.tag='span';}
    if(token.tag==='ol'&&/^\d+$/.test(String(token.attrGet('start')??'')))node.attrs={start:String(token.attrGet('start')??'')};
    target().push(node);stack.push(node.children!);
   }else if(token.nesting===-1){if(stack.length>1)stack.pop();}

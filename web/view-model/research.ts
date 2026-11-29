@@ -144,6 +144,37 @@ export function jurySubjectFromReply(text: string): { subject: ResearchSubject; 
   return {subject:{title:title.slice(0,200),content:text.slice(0,RESEARCH_TEXT_MAX)},truncated:text.length>RESEARCH_TEXT_MAX};
 }
 
+/** 将正文中的研究记录短 ID（8 位 hex）或完整 UUID 转为可点击的站内锚点链接，跳过代码块与已有链接。 */
+export function linkRecordRefs(text: string, records: ReadonlyArray<{ id: string; title?: string }>): string {
+  if (!text || !records.length) return text;
+  const fullMap = new Map<string, string>();
+  const shortCounts = new Map<string, number>();
+  const shortMap = new Map<string, string>();
+  for (const record of records) {
+    if (!record.id) continue;
+    const id = record.id.toLowerCase();
+    fullMap.set(id, record.id);
+    if (/^[0-9a-f]{8}/.test(id)) {
+      const prefix = id.slice(0, 8);
+      shortCounts.set(prefix, (shortCounts.get(prefix) ?? 0) + 1);
+      shortMap.set(prefix, record.id);
+    }
+  }
+  const replacePlain = (segment: string) => segment.replace(
+    /(?<![0-9a-fA-F-])([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-fA-F-])/gi,
+    (match) => {
+      const key = match.toLowerCase();
+      const target = key.length > 8 ? fullMap.get(key) : (shortCounts.get(key) === 1 ? shortMap.get(key) : undefined);
+      return target ? `[${match}](#prism-record:${target})` : match;
+    },
+  );
+  // 保护 fenced code block、行内代码与既有 markdown 链接不被改写
+  return text.replace(/(```[\s\S]*?```|`[^`\n]+`|\[[^\]]*\]\([^)]+\))/g, '\0$1\0')
+    .split('\0')
+    .map((part, index) => (index % 2 === 1 ? part : replacePlain(part)))
+    .join('');
+}
+
 /** 发言记录JSON安全取摘要：output.summary优先，回退正文前段。 */
 export function speechSummary(output: { summary?: string; text?: string } | null | undefined, fallbackChars = 140): string {
 	if (!output) return '';

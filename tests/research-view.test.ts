@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {phaseNavLabel,railGroupKey,phaseAtScroll,claimTargetIndex,speechSummary,majorityVerdict,inputViewOf,dispositionFields,reviewSubjectFor,normalizeDecision,juryDraftIssue,effectiveJuryObjective,reviewCriteriaFor,JURY_CRITERIA_TEMPLATES,appendCriteriaTemplate,jurySubjectFromReply} from '../web/view-model/research.js';
+import {phaseNavLabel,railGroupKey,phaseAtScroll,claimTargetIndex,speechSummary,majorityVerdict,inputViewOf,dispositionFields,reviewSubjectFor,normalizeDecision,juryDraftIssue,effectiveJuryObjective,reviewCriteriaFor,JURY_CRITERIA_TEMPLATES,appendCriteriaTemplate,jurySubjectFromReply,linkRecordRefs} from '../web/view-model/research.js';
 import type {ResearchRecord,ResearchReport,ResearchView} from '../contracts/research.js';
 
 const record=(over:Partial<ResearchRecord>):ResearchRecord=>({id:'r',kind:'source',participantId:null,phaseTaskId:null,title:'资料',content:'',hash:'h',url:null,truncated:false,published:true,...over});
@@ -209,4 +209,19 @@ test('决定草稿归一化: 超限候选与空草案分别报issue',()=>{
  const empty=normalizeDecision(null,'  ');
  assert.equal(empty.issues.includes('proposition-empty'),true);
  assert.equal(empty.ready,false);
+});
+
+test('研究正文记录短ID转为可点击站内锚点并跳过代码与已有链接',()=>{
+ const recs=[
+  {id:'919cf2e7-1111-4111-8111-111111111111',title:'央广网'},
+  {id:'1bb0df15-2222-4222-8222-222222222222',title:'财新'},
+  {id:'aaaaaaaa-1111-4111-8111-111111111111',title:'冲突A'},
+  {id:'aaaaaaaa-2222-4222-8222-222222222222',title:'冲突B'},
+ ];
+ const out=linkRecordRefs('见记录（919cf2e7、1bb0df15），跳过 `919cf2e7` 和 [已有](https://example.com/919cf2e7)，冲突 aaaaaaaa 不链。',recs);
+ assert.ok(out.includes('[919cf2e7](#prism-record:919cf2e7-1111-4111-8111-111111111111)'));
+ assert.ok(out.includes('[1bb0df15](#prism-record:1bb0df15-2222-4222-8222-222222222222)'));
+ assert.ok(out.includes('`919cf2e7`'));
+ assert.ok(out.includes('[已有](https://example.com/919cf2e7)'));
+ assert.ok(out.includes('冲突 aaaaaaaa 不链'));
 });
