@@ -172,19 +172,37 @@ class BrowserHost {
      *  deadline 用独立定时器兜底——首轮求值挂起时不依赖轮询链自身的超时检查。 */
     waitForSettled(wc, timeoutMs) {
         return new Promise(resolve => {
-            const timer = setTimeout(() => { settled = true; resolve(); }, timeoutMs);
-            timer.unref();
             let settled = false;
-            const done = () => { if (!settled) { settled = true; clearTimeout(timer); resolve(); } };
+            let pollTimer = null;
+            const done = () => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    if (pollTimer) clearTimeout(pollTimer);
+                    resolve();
+                }
+            };
+            const timer = setTimeout(done, timeoutMs);
+            timer.unref();
             const poll = () => {
-                if (wc.isDestroyed()) return done();
+                if (settled || wc.isDestroyed()) return done();
                 wc.executeJavaScript('document.readyState', true).then(state => {
+                    if (settled || wc.isDestroyed()) return done();
                     if (state === 'complete' || state === 'interactive') return done();
-                    setTimeout(poll, 250);
+                    pollTimer = setTimeout(poll, 250);
+                    pollTimer.unref();
                 }, () => done());
             };
             poll();
         });
+    }
+
+    assertAlive(wc) {
+        if (wc.isDestroyed()) {
+            const e = new Error('内嵌浏览器窗口已关闭');
+            e.code = 'BROWSER_FAILED';
+            throw e;
+        }
     }
 
     async navigate({ url }) {
@@ -198,7 +216,9 @@ class BrowserHost {
             wc.loadURL(target.href).catch(error => { if (!`${error?.message ?? ''}`.includes('ERR_ABORTED')) throw error; }),
             new Promise((_, reject) => { const t = setTimeout(() => reject(Object.assign(new Error('页面加载超时（20秒）'), { code: 'BROWSER_TIMEOUT' })), 20_000); t.unref(); }),
         ]);
+        this.assertAlive(wc);
         await this.waitForSettled(wc, 5000);
+        this.assertAlive(wc);
         return this.page(wc);
     }
 
@@ -206,16 +226,21 @@ class BrowserHost {
         const wc = this.ensureWindow();
         if (!wc.navigationHistory.canGoBack()) { const e = new Error('没有可后退的历史'); e.code = 'VALIDATION_FAILED'; throw e; }
         this.refs.clear();
-        const done = new Promise(resolve => wc.once('did-stop-loading', resolve));
+        let onStop;
+        const done = new Promise(resolve => { onStop = resolve; wc.once('did-stop-loading', onStop); });
         wc.goBack();
         await Promise.race([done, new Promise(resolve => { const t = setTimeout(resolve, 8000); t.unref(); })]);
+        if (!wc.isDestroyed() && onStop) wc.removeListener('did-stop-loading', onStop);
+        this.assertAlive(wc);
         await this.waitForSettled(wc, 5000);
+        this.assertAlive(wc);
         return this.page(wc);
     }
 
     async snapshot() {
         const wc = this.ensureWindow();
         await this.waitForSettled(wc, 5000);
+        this.assertAlive(wc);
         const data = await wc.executeJavaScript(SNAPSHOT_SCRIPT, true);
         this.refs.clear();
         for (const element of data.elements) this.refs.set(element.ref, element);
@@ -225,6 +250,7 @@ class BrowserHost {
     async screenshot() {
         const wc = this.ensureWindow();
         await this.waitForSettled(wc, 3000);
+        this.assertAlive(wc);
         const image = await wc.capturePage();
         if (image.isEmpty()) { const e = new Error('截图为空：页面尚未渲染完成，请稍后重试'); e.code = 'BROWSER_FAILED'; throw e; }
         const size = image.getSize();
@@ -233,25 +259,37 @@ class BrowserHost {
 
     /** 元素操作脚本执行：点击/提交会立刻触发导航并挂起 executeJavaScript 的返回（R90 真机冒烟实测），
      *  主框架导航事件先行时提前兑现为 found=true——无头窗口内除本次操作外没有其他导航来源，归因安全。 */
-    runActionScript(wc, expression) {
+    runActionScript(wc, expression, timeoutMs = 15_000) {
         return new Promise((resolve, reject) => {
             let settled = false;
+            const cleanup = () => {
+                clearTimeout(timer);
+                if (!wc.isDestroyed()) {
+                    wc.removeListener('did-start-navigation', onNav);
+                    wc.removeListener('destroyed', onDestroyed);
+                }
+            };
             const finish = outcome => {
                 if (settled) return;
                 settled = true;
-                wc.removeListener('did-start-navigation', onNav);
+                cleanup();
                 resolve(outcome);
             };
-            const onNav = (_event, _url, _isInPlace, isMainFrame) => {
-                if (isMainFrame) finish({ found: true, url: wc.getURL() });
-            };
-            wc.on('did-start-navigation', onNav);
-            wc.executeJavaScript(expression, true).then(finish, error => {
+            const fail = error => {
                 if (settled) return;
                 settled = true;
-                wc.removeListener('did-start-navigation', onNav);
+                cleanup();
                 reject(error);
-            });
+            };
+            const onNav = (_event, _url, _isInPlace, isMainFrame) => {
+                if (isMainFrame) finish({ found: true, url: wc.isDestroyed() ? '' : wc.getURL() });
+            };
+            const onDestroyed = () => fail(Object.assign(new Error('内嵌浏览器窗口已关闭'), { code: 'BROWSER_FAILED' }));
+            const timer = setTimeout(() => fail(Object.assign(new Error('页面操作超时'), { code: 'BROWSER_TIMEOUT' })), timeoutMs);
+            timer.unref();
+            wc.on('did-start-navigation', onNav);
+            wc.once('destroyed', onDestroyed);
+            wc.executeJavaScript(expression, true).then(finish, fail);
         });
     }
 
@@ -265,7 +303,9 @@ class BrowserHost {
             outcome = await this.runActionScript(wc, `${ELEMENT_ACTION_SCRIPT}(${JSON.stringify({ op: 'click', path })})`);
         }
         if (!outcome?.found) { const e = new Error('目标元素不存在或已变化，请重新 browser_snapshot'); e.code = 'VALIDATION_FAILED'; throw e; }
+        this.assertAlive(wc);
         await this.waitForSettled(wc, 3000);
+        this.assertAlive(wc);
         return { ok: true, ...this.page(wc) };
     }
 
@@ -274,7 +314,9 @@ class BrowserHost {
         const path = this.pathOf(args);
         const outcome = await this.runActionScript(wc, `${ELEMENT_ACTION_SCRIPT}(${JSON.stringify({ op: 'fill', path, value: String(args.value ?? ''), submit: args.submit === true })})`);
         if (!outcome?.found) { const e = new Error('目标输入框不存在或已变化，请重新 browser_snapshot'); e.code = 'VALIDATION_FAILED'; throw e; }
+        this.assertAlive(wc);
         await this.waitForSettled(wc, args.submit === true ? 5000 : 1000);
+        this.assertAlive(wc);
         return { ok: true, ...this.page(wc) };
     }
 
@@ -324,8 +366,10 @@ class BrowserHost {
             parent.on('move', place);
             parent.on('resize', place);
             this.unwatchParent = () => {
-                parent.removeListener('move', place);
-                parent.removeListener('resize', place);
+                if (!parent.isDestroyed()) {
+                    parent.removeListener('move', place);
+                    parent.removeListener('resize', place);
+                }
             };
         }
         return { visible: true, ...this.page(wc) };

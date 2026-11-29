@@ -44,8 +44,9 @@ else {
   app.on('activate', () => { if (window) window.show(); else if (origin) void createWindow(); else logLine('activate 时后端尚未就绪，忽略'); });
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
   app.on('before-quit', event => {
-    if (!backend || backend.exitCode !== null || shutdownStarted) return;
-    event.preventDefault(); quitting = true; shutdownStarted = true;
+    quitting = true;
+    if (!backend || backend.exitCode !== null || backend.signalCode !== null || shutdownStarted) return;
+    event.preventDefault(); shutdownStarted = true;
     const child = backend;
     const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
     child.once('exit', () => { clearTimeout(timer); backend = undefined; app.quit(); });
@@ -191,7 +192,7 @@ function backendRequest(child, message, replyType, timeoutMs = 15000) {
 }
 
 async function stopBackendGracefully(child) {
-  if (!child || child.exitCode !== null) return;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise(resolve => {
     const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } resolve(); }, 20000);
     child.once('exit', () => { clearTimeout(timer); resolve(); });
@@ -303,7 +304,10 @@ async function applyUpdate(releaseId) {
       updater.store.writeState({ activeReleaseId: fallback.releaseId });
       origin = `http://127.0.0.1:${started.port}`;
       applyFlow = null; broadcastState();
-      if (window && !window.isDestroyed()) await window.loadURL(origin);
+      if (window && !window.isDestroyed()) {
+        try { await window.loadURL(origin); }
+        catch (loadError) { logLine(`回退后重载界面失败（已忽略）：${loadError.message}`); }
+      }
     } catch (fallbackError) {
       applyFlow = null;
       logLine(`回退启动失败：${fallbackError.message}`);

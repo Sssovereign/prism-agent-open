@@ -73,3 +73,13 @@ test('buildRequestGuard：协议拒绝同步 cancel，主机判定异步 cancel'
     assert.deepEqual(verdict, { cancel: true });
     assert.ok(logs.some(m => m.includes('RESTRICTED_ADDRESS') || m.includes('PROTOCOL_')), '拒绝应落日志');
 });
+
+test('buildRequestGuard：子资源放行 data:/about:/blob:null，私网 blob 仍拦截', async () => {
+    clearVerdictCache();
+    const guard = buildRequestGuard();
+    const check = (url, resourceType = 'image') => new Promise(resolve => guard({ url, resourceType }, resolve));
+    assert.deepEqual(await check('data:image/png;base64,AAAA'), { cancel: false });
+    assert.deepEqual(await check('about:blank', 'subFrame'), { cancel: false });
+    assert.deepEqual(await check('blob:null/123e4567-e89b-12d3-a456-426614174000'), { cancel: false });
+    assert.deepEqual(await check('blob:http://127.0.0.1/123e4567-e89b-12d3-a456-426614174000'), { cancel: true });
+});

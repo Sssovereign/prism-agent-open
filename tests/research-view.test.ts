@@ -1,10 +1,66 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {phaseNavLabel,railGroupKey,phaseAtScroll,claimTargetIndex,speechSummary,majorityVerdict,inputViewOf,dispositionFields,reviewSubjectFor,normalizeDecision} from '../web/view-model/research.js';
+import {phaseNavLabel,railGroupKey,phaseAtScroll,claimTargetIndex,speechSummary,majorityVerdict,inputViewOf,dispositionFields,reviewSubjectFor,normalizeDecision,juryDraftIssue,effectiveJuryObjective,reviewCriteriaFor,JURY_CRITERIA_TEMPLATES,appendCriteriaTemplate,jurySubjectFromReply} from '../web/view-model/research.js';
 import type {ResearchRecord,ResearchReport,ResearchView} from '../contracts/research.js';
 
 const record=(over:Partial<ResearchRecord>):ResearchRecord=>({id:'r',kind:'source',participantId:null,phaseTaskId:null,title:'资料',content:'',hash:'h',url:null,truncated:false,published:true,...over});
 const view=(over:Partial<ResearchView>):ResearchView=>({id:'v',phaseTaskId:'pt1',participantId:'p1',role:'pro',recordIds:['r'],hashes:{r:'h'},tools:['research_read','research_search'],supplementThrough:0,policyVersion:'research-v1',...over});
+const report=(over:Partial<ResearchReport>={}):ResearchReport=>({version:2,runId:'run',mode:'debate',text:'结论',execution:'complete',evidenceStatus:'insufficient',sourceCount:0,evidenceCount:0,claimCount:0,tally:null,limitations:[],recordIds:[],...over});
+
+test('评审议题优先人工输入，否则由标题生成并限制长度',()=>{
+ assert.equal(effectiveJuryObjective(' 指定重点 ',{title:'方案 A'}),'指定重点');
+ assert.equal(effectiveJuryObjective(' ',{title:' 方案 A '}),'评审：方案 A');
+ assert.equal(effectiveJuryObjective('',null),'');
+ assert.equal(effectiveJuryObjective('',{title:' '}),'');
+ assert.equal(effectiveJuryObjective('',{title:'甲'.repeat(20_000)}).length,20_000);
+});
+
+test('复核标准从三种处置提取并去重，保留必达属性',()=>{
+ assert.deepEqual(reviewCriteriaFor(report({disposition:{kind:'adopt',hardConstraints:' 保留数据；保持兼容\n保留数据'}})),[
+  {text:'保留数据',mustHave:true},{text:'保持兼容',mustHave:true},
+ ]);
+ assert.deepEqual(reviewCriteriaFor(report({disposition:{kind:'trial',successCriteria:'吞吐达标;错误率达标',scope:'先试两个节点',reEvalTrigger:'覆盖两周'}})),[
+  {text:'吞吐达标',mustHave:true},{text:'错误率达标',mustHave:true},{text:'先试两个节点',mustHave:false},{text:'覆盖两周',mustHave:false},
+ ]);
+ assert.deepEqual(reviewCriteriaFor(report({disposition:{kind:'defer',missingEvidence:'核对订单',reDecisionConditions:'确认回款'}})),[
+  {text:'核对订单',mustHave:true},{text:'确认回款',mustHave:true},
+ ]);
+});
+
+test('复核已有评审继承标准，旧报告用限制或默认项补足，长度与数量有上限',()=>{
+ const old=[{id:'k1',text:' 核对原文 ',mustHave:true},{id:'k2',text:'核对日期',mustHave:false}];
+ assert.deepEqual(reviewCriteriaFor(report({mode:'jury',criteria:old})),old.map(({text,mustHave})=>({text:text.trim(),mustHave})));
+ assert.deepEqual(reviewCriteriaFor(report({limitations:['样本有限','费用口径待核','无需纳入']})),[
+  {text:'核查限制项：样本有限',mustHave:false},{text:'核查限制项：费用口径待核',mustHave:false},
+ ]);
+ assert.equal(reviewCriteriaFor(report()).filter(item=>item.mustHave).length,2);
+ const long=Array.from({length:15},(_,i)=>`${i} ${'甲'.repeat(2100)}`).join('\n');
+ const result=reviewCriteriaFor(report({disposition:{kind:'adopt',hardConstraints:long}}));
+ assert.equal(result.length,12);
+ assert.ok(result.every(item=>item.text.length===2000));
+});
+
+test('评审标准模板合法，空白直接填入，超限保留全部自定义标准',()=>{
+ for(const {criteria} of JURY_CRITERIA_TEMPLATES){
+  assert.ok(criteria.length>=1&&criteria.length<=12&&criteria.every(item=>item.text.trim())&&criteria.some(item=>item.mustHave));
+ }
+ const template=JURY_CRITERIA_TEMPLATES[0].criteria;
+ assert.deepEqual(appendCriteriaTemplate([{text:' ',mustHave:false}],template).criteria,template);
+ const filled=Array.from({length:11},(_,i)=>({text:`自定义第 ${i+1} 条`,mustHave:i===0}));
+ const appended=appendCriteriaTemplate(filled,template);
+ assert.equal(appended.overflow,true);
+ assert.equal(appended.remaining,1);
+ assert.deepEqual(appended.criteria,[...filled,template[0]]);
+ assert.equal(appendCriteriaTemplate(appended.criteria,template).criteria.length,12);
+});
+
+test('普通答复转评审保留正文和首行，长答复带可见提示所需的截取状态',()=>{
+ assert.deepEqual(jurySubjectFromReply('\n方案 A\n正文'),{subject:{title:'方案 A',content:'\n方案 A\n正文'},truncated:false});
+ const converted=jurySubjectFromReply('甲'.repeat(20_001));
+ assert.equal(converted.subject.title.length,200);
+ assert.equal(converted.subject.content.length,20_000);
+ assert.equal(converted.truncated,true);
+});
 
 test('research面板: 阶段导航标签按phaseKey与轮次组织',()=>{
  assert.equal(phaseNavLabel({id:'p',label:'pro',role:'pro',ordinal:0,phaseKey:'opening_pro',roundNo:0,status:'succeeded'},{role:'正方',opening:'开题',round:(n)=>`第${n}轮`}),'正方 · 开题');
@@ -58,6 +114,21 @@ test('research面板: 复核输入使用方案或主张原文，旧裁决留在�
  };
  assert.deepEqual(reviewSubjectFor(report,'上线哪种方案？'),{title:'先上线可读性',content:'先上线可读性'});
  assert.equal(reviewSubjectFor(report,'上线哪种方案？','旧报告兼容是硬约束').content,'旧报告兼容是硬约束');
+});
+
+test('research面板: 无决策辩论复核以主持结论为被评对象，空结论回退议题',()=>{
+ const report:ResearchReport={version:2,runId:'debate',mode:'debate',text:'完整主持结论',summary:'结论摘要',execution:'complete',evidenceStatus:'insufficient',sourceCount:0,evidenceCount:0,claimCount:0,tally:null,limitations:[],recordIds:[]};
+ assert.deepEqual(reviewSubjectFor(report,'是否迁移？'),{title:'是否迁移？',content:'结论摘要\n\n完整主持结论'});
+ assert.equal(reviewSubjectFor({...report,summary:'完整主持结论'},'是否迁移？').content,'完整主持结论');
+ const empty:ResearchReport={version:2,runId:'debate',mode:'debate',text:'',execution:'complete',evidenceStatus:'insufficient',sourceCount:0,evidenceCount:0,claimCount:0,tally:null,limitations:[],recordIds:[]};
+ assert.equal(reviewSubjectFor(empty,'是否迁移？').content,'是否迁移？');
+});
+
+test('评审草稿: 被评对象与至少一项标准缺一不可',()=>{
+ assert.equal(juryDraftIssue(null,[{text:'a'}]),'subject');
+ assert.equal(juryDraftIssue({title:'t',content:' '},[{text:'a'}]),'subject');
+ assert.equal(juryDraftIssue({title:'t',content:'c'},[{text:'  '}]),'criteria');
+ assert.equal(juryDraftIssue({title:'t',content:'c'},[{text:''},{text:'b'}]),null);
 });
 
 test('research面板: 发言摘要优先summary并按正文长度回退',()=>{

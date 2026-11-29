@@ -103,12 +103,19 @@ async function downloadToFile(url, guard, destPath, maxBytes, onProgress, timeou
       const contentLength = Number(response.headers.get('content-length'));
       if (response.status === 206) {
         const rangeStart = Number(/^bytes (\d+)-/.exec(String(response.headers.get('content-range') ?? ''))?.[1] ?? NaN);
-        if (rangeStart !== base) throw new FeedError('FEED_RANGE_MISMATCH');
+        if (rangeStart !== base) {
+          await response.body?.cancel?.().catch(() => {});
+          rmSync(destPath, { force: true });
+          throw new FeedError('FEED_RANGE_MISMATCH');
+        }
       }
-      else if (response.status === 200) { if (base > 0) rmSync(destPath, { force: true }); base = 0; } // 服务端不支持Range：整包重来
-      else throw response.status === 404 ? new FeedError('FEED_NOT_FOUND')
-        : [403, 429].includes(response.status) ? new FeedError('FEED_RATE_LIMITED', String(response.status))
-        : new FeedError('FEED_HTTP_STATUS', String(response.status));
+      else if (response.status === 200) { rmSync(destPath, { force: true }); base = 0; } // 服务端不支持Range或0字节残留：整包重来
+      else {
+        await response.body?.cancel?.().catch(() => {});
+        throw response.status === 404 ? new FeedError('FEED_NOT_FOUND')
+          : [403, 429].includes(response.status) ? new FeedError('FEED_RATE_LIMITED', String(response.status))
+          : new FeedError('FEED_HTTP_STATUS', String(response.status));
+      }
       if (base + (Number.isFinite(contentLength) ? contentLength : 0) > maxBytes) throw new FeedError('FEED_PAYLOAD_TOO_LARGE');
       mkdirSync(dirname(destPath), { recursive: true, mode: 0o700 });
       file = await open(destPath, base > 0 ? 'r+' : 'wx', 0o600);

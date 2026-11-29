@@ -56,3 +56,30 @@ test('late usage response cannot overwrite newer snapshot or disposed session', 
  const late=session.refreshUsage();session.dispose();pending[2]!(response({scope:'conversation',conversationId:'disposed'}));await late;
  assert.equal(session.usage.value?.conversationId,'new');
 });
+
+for(const [name, body] of [
+ ['empty stream', ''],
+ ['snapshot and repeated status only', ['snapshot','run'].map(type=>`data: ${JSON.stringify({type,run:{id:'r',status:'running'}})}\n\n`).join('')],
+] as const) {
+ test(`SSE ${name} exhausts the retry budget and manual recovery restores the stream`, async t=>{
+  let sseCalls=0;
+  t.mock.method(globalThis,'setTimeout',((fn:()=>void)=>{ queueMicrotask(fn); return 0 as unknown as ReturnType<typeof setTimeout>; }) as typeof setTimeout);
+  t.mock.method(globalThis,'fetch',async (url:string)=>{
+   if(!url.includes('/events/stream'))return response(windowOf(run([],sseCalls<=8?'running':'succeeded')));
+   sseCalls++;
+   const recovered=`data: ${JSON.stringify({type:'end',run:{id:'r',status:'succeeded'}})}\n\n`;
+   return new Response(sseCalls<=8 ? body : recovered,{headers:{'content-type':'text/event-stream'}});
+  });
+  const session=new RealRunSession('r');t.after(()=>session.dispose());
+  session.status.value='running';
+  const loop=(session as unknown as {reconnectLoop():Promise<void>}).reconnectLoop();
+  for(let i=0;i<80&&!session.loadError.value;i++) await new Promise(r=>setImmediate(r));
+  assert.equal(sseCalls,8);
+  assert.match(session.loadError.value,/重试加载/);
+  await session.retryHistory();
+  await loop;
+  assert.equal(sseCalls,9);
+  assert.equal(session.status.value,'succeeded');
+  assert.equal(session.loadError.value,'');
+ });
+}

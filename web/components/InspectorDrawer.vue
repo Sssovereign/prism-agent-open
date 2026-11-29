@@ -14,7 +14,12 @@ const emit = defineEmits<{ (e: 'close'): void; (e: 'create-project'): void; (e: 
 function onTabKey(event: KeyboardEvent) {
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
   event.preventDefault();
-  const tab = event.key === 'Home' ? 'files' : event.key === 'End' ? 'delivery' : props.tab === 'files' ? 'browser' : 'files';
+  const order: InspectorTab[] = ['files', 'browser', 'delivery'];
+  const current = order.indexOf(props.tab);
+  const tab: InspectorTab = event.key === 'Home' ? 'files'
+    : event.key === 'End' ? 'delivery'
+    : event.key === 'ArrowLeft' ? order[(current + order.length - 1) % order.length]!
+    : order[(current + 1) % order.length]!;
   emit('update:tab', tab);
   const target = event.currentTarget as HTMLElement;
   target.querySelector<HTMLButtonElement>(`[data-tab="${tab}"]`)?.focus();

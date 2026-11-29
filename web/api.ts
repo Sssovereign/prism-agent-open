@@ -55,6 +55,7 @@ export async function v1<T>(url: string, init: RequestInit = {}): Promise<T> {
     });
   }
   // /me与login都返回csrfToken：刷新后内存态为空，统一在此恢复，避免刷新后写请求全被CSRF拒绝
+  if (!body || typeof body !== 'object' || !('data' in body)) return undefined as T;
   const data = (body as Envelope<T>).data as { csrfToken?: unknown } | undefined;
   if (generation === sessionGeneration && data && typeof data.csrfToken === 'string' && /^[0-9a-f]{64}$/.test(data.csrfToken) && data.csrfToken !== csrfToken) setCsrfToken(data.csrfToken);
   return (body as Envelope<T>).data;

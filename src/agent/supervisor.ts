@@ -9,7 +9,7 @@ import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { Db } from '../storage/db.js';
+import type { Db, Tx } from '../storage/db.js';
 import { ApiError } from '../../contracts/errors.js';
 import { resolveModelParameters } from '../models/parameterResolver.js';
 import type { FrozenModelParameters, AgentRuntimeSettings, ThinkingLevel } from '../../contracts/models.js';
@@ -1106,9 +1106,12 @@ export class Supervisor {
                     try { result = await this.userQuestions.ask(active.runId, invocationId, args, active.userId || this.ownerOfRun(active.runId)); }
                     finally { active.startedAtMs += Date.now() - startedAt; }
                     break;
-                case 'read_file':
-                    result = await toolReadFile(this.grantOf(active), { path: String(args.path ?? ''), offset: Number(args.offset ?? 1) || undefined, limit: Number(args.limit ?? 400) || undefined });
+                case 'read_file': {
+                    const read = await toolReadFile(this.grantOf(active), { path: String(args.path ?? ''), offset: Number(args.offset ?? 1) || undefined, limit: Number(args.limit ?? 400) || undefined });
+                    // 研究run：读到的项目文本文件归档为本阶段source（能力快照fileSources；旧run原样返回）
+                    result = this.research.isResearch(active.runId) ? await this.research.archiveFileRead(active.attemptId, this.grantOf(active), read) : read;
                     break;
+                }
                 case 'read_image': {
                     if(!resolveVisionSupport(active.binding.protocol??'openai-completions',active.binding.baseUrl,active.binding.modelId,active.binding.parameters?.advanced))throw new ApiError('VALIDATION_FAILED','当前模型不支持图片输入，请改用视觉模型');
                     const image=await toolReadImage(this.grantOf(active),{path:String(args.path??'')});
@@ -1235,8 +1238,21 @@ export class Supervisor {
                 this.db.db.prepare("UPDATE tool_invocations SET state='cancelled',error_code='RUN_NOT_ACTIVE',updated_at=? WHERE id=? AND state='claimed'").run(now, invocationId);
                 respond(false, undefined, { code: 'RUN_NOT_ACTIVE', message: '任务已结束' }); return;
             }
-            this.db.db.prepare(`UPDATE tool_invocations SET state='succeeded', result_json=?, updated_at=? WHERE id=? AND state='claimed'`)
-                .run(JSON.stringify(summarizeResult(result)).slice(0, 100_000), now, invocationId);
+            const summarized = summarizeResult(result);
+            let serializedResult = JSON.stringify(summarized);
+            if (serializedResult.length > 100_000) {
+                const fallback: Record<string, unknown> = { truncated: true, summary: summarizeResult(result, true) };
+                if (summarized && typeof summarized === 'object' && !Array.isArray(summarized)) {
+                    const obj = summarized as Record<string, unknown>;
+                    for (const key of ['changeRecordId', 'exitCode', 'path', 'artifactId', 'sourceId']) {
+                        if (obj[key] !== undefined) fallback[key] = obj[key];
+                    }
+                }
+                serializedResult = JSON.stringify(fallback);
+            }
+            const settled = this.db.db.prepare(`UPDATE tool_invocations SET state='succeeded', result_json=?, updated_at=? WHERE id=? AND state='claimed'`)
+                .run(serializedResult, now, invocationId);
+            if (!settled.changes) return;
             this.emit(active.runId, 'tool.completed', { invocationId, tool: spec.name, ok: true, durationMs: Date.now() - startedAt, summary: summarizeResult(result, true) }, 'public', active.attemptId);
             respond(true, { ok: true, result });
         }
@@ -1244,8 +1260,9 @@ export class Supervisor {
             const now = new Date().toISOString();
             const code = error instanceof ApiError ? error.code : 'TOOL_FAILED';
             const message = error instanceof Error ? error.message.slice(0, 300) : '工具执行失败';
-            this.db.db.prepare(`UPDATE tool_invocations SET state='failed', error_code=?, result_json=?, updated_at=? WHERE id=? AND state='claimed'`)
+            const settled = this.db.db.prepare(`UPDATE tool_invocations SET state='failed', error_code=?, result_json=?, updated_at=? WHERE id=? AND state='claimed'`)
                 .run(code, JSON.stringify({ error: message }), now, invocationId);
+            if (!settled.changes) return;
             this.emit(active.runId, 'tool.completed', { invocationId, tool: spec.name, ok: false, error: code, message }, 'public', active.attemptId);
             respond(false, undefined, { code, message });
         }
@@ -1506,14 +1523,19 @@ export class Supervisor {
 
     private onRunnerExit(active: ActiveRun, code: number | null, signal: string | null, stderrTail: string): void {
         const runId = active.runId;
+        const current = this.active.get(runId);
         this.memoryLifecycle.cancel(active.attemptId);
-        if (this.active.get(runId) === active) this.userQuestions.cancelRun(runId, 'RUNNER_EXITED');
-        if(this.active.get(runId)===active)this.active.delete(runId);
+        if (current === active) {
+            this.userQuestions.cancelRun(runId, 'RUNNER_EXITED');
+            this.active.delete(runId);
+        }
         this.bindingByAttempt.delete(active.attemptId);
         if (active.cancelTimer) clearTimeout(active.cancelTimer);
         const now = new Date().toISOString();
-        const run = this.db.db.prepare('SELECT status FROM runs WHERE id=?').get(runId) as { status: string };
         this.db.db.prepare(`UPDATE worker_instances SET state='stopped', stopped_at=?, updated_at=? WHERE attempt_id=?`).run(now, now, active.attemptId);
+        if (current && current !== active) return;
+        const run = this.db.db.prepare('SELECT status FROM runs WHERE id=?').get(runId) as { status: string } | undefined;
+        if (!run) return;
         if (active.status === 'cancelling' || run.status === 'cancelling') {
             if (active.cleanupFailed) {
                 this.db.db.prepare(`UPDATE runs SET status='needs_reconciliation', updated_at=? WHERE id=?`).run(now, runId);
@@ -1529,32 +1551,17 @@ export class Supervisor {
         if(this.research.isResearch(runId)&&active.status==='finalizing'&&run.status==='created'&&!this.stopping){
             this.research.launchNext(runId,active.sessionId);return;
         }
-        if (run.status === 'running') {
-            // runner异常退出：attempt失败；Run按失败终结（成功阶段不重放，由resume/retry走新attempt）
-            this.failRunningRun(runId, active.attemptId, 'RUNNER_EXITED', { signal, exitCode: code, stderr: stderrTail.slice(0, 300) });
-            return;
-        }
-        // waiting_approval下runner退出（含审批15分钟未处理的必然路径）：此前无分支处理，
-        // run永久停留waiting_approval且后续「批准」返回200却静默失效。按未确认写入分流终结。
-        if (run.status === 'waiting_approval') {
-            this.finalizeInterruptedRun(runId, active.attemptId, 'RUNNER_EXITED');
-            this.emit(runId, 'run.failed', { error: 'RUNNER_EXITED', signal, exitCode: code, stderr: stderrTail.slice(0, 300) }, 'public');
+        if (run.status === 'running' || run.status === 'waiting_approval') {
+            this.finalizeInterruptedRun(runId, active.attemptId, 'RUNNER_EXITED', { signal, exitCode: code, stderr: stderrTail.slice(0, 300) });
         }
         // waiting_input保持等待语义（resume时ensurePreviousWorkerStopped兜底）；其余残留状态不在此改写。
     }
 
-    /** 运行中attempt的结构化失败终结：attempt/阶段失败+run按给定code终结。
-     * 两个调用方：onRunnerExit（进程异常退出，RUNNER_EXITED）与run_failed帧
-     * （runner经pi分类器归因的模型错误，code如PROVIDER_ERROR/CREDENTIAL_REQUIRED）。
-     * SQL带status='running'守卫：run已取消/终结时no-op。 */
+    /** 执行器报告的结构化失败。只有明确失败且无未确认副作用时可排期重试。 */
     private failRunningRun(runId: string, attemptId: string, code: string, extra: Record<string, unknown> = {}): void {
-        const now = new Date().toISOString();
-        this.db.db.prepare(`UPDATE attempts SET status='failed', error_code=?, updated_at=? WHERE id=? AND status='running'`).run(code, now, attemptId);
-        this.db.db.prepare(`UPDATE phase_tasks SET status='failed', updated_at=? WHERE id=(SELECT phase_task_id FROM attempts WHERE id=?) AND status='running'`).run(now, attemptId);
-        const claimed = this.db.db.prepare(`UPDATE runs SET status='failed', ended_at=?, stop_reason=?, updated_at=? WHERE id=? AND status='running'`).run(now, code, now, runId);
-        this.emit(runId, 'run.failed', { error: code, ...extra }, 'public');
-        // 仅真实running→failed迁移才排期：no-op调用（run已终结）不重复排期
-        if (claimed.changes === 1 && extra.retryable !== false) this.scheduleAutoRetry(runId, attemptId, code);
+        if (this.finalizeInterruptedRun(runId, attemptId, code, extra) && extra.retryable !== false) {
+            this.scheduleAutoRetry(runId, attemptId, code);
+        }
     }
 
     /** 自动重试间隔（ms）：PRISM_AUTO_RETRY_DELAYS_MS逗号分隔可覆盖（测试调短）。 */
@@ -1589,7 +1596,7 @@ export class Supervisor {
         try {
             const run = this.db.db.prepare('SELECT status, stop_reason, config_snapshot_json FROM runs WHERE id=?').get(runId) as { status: string; stop_reason: string | null; config_snapshot_json: string } | undefined;
             if (!run || run.status !== 'failed' || run.stop_reason !== code) return;
-            const attempt = this.db.db.prepare(`SELECT a.id FROM attempts a JOIN phase_tasks pt ON pt.id=a.phase_task_id WHERE pt.run_id=? ORDER BY a.number DESC LIMIT 1`).get(runId) as { id: string } | undefined;
+            const attempt = this.db.db.prepare(`SELECT a.id FROM attempts a JOIN phase_tasks pt ON pt.id=a.phase_task_id WHERE pt.run_id=? ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1`).get(runId) as { id: string } | undefined;
             if (!attempt || attempt.id !== fromAttemptId) return;
             const ownerId = this.db.db.prepare('SELECT p.owner_user_id AS id FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.id=?').get(runId) as { id: string };
             const snapshot = JSON.parse(run.config_snapshot_json) as RunConfigSnapshot;
@@ -1607,30 +1614,43 @@ export class Supervisor {
         this.autoRetryTimers.delete(runId);
     }
 
-    /** 中断终终权威路径：attempt/阶段失败，未决审批与调用清理；有未确认写入→needs_reconciliation，否则failed可原地重试。 */
-    private finalizeInterruptedRun(runId: string, attemptId: string, stopReason: string): void {
+    private settleInterruptedInvocations(tx: Tx, runId: string, reason: string, now: string): boolean {
+        tx.prepare(`UPDATE approvals SET state='cancelled', cancellation_reason=?, updated_at=? WHERE state='pending' AND invocation_id IN (SELECT id FROM tool_invocations WHERE run_id=?)`).run(reason, now, runId);
+        tx.prepare(`UPDATE tool_invocations SET state='unknown', error_code=?, updated_at=? WHERE run_id=? AND COALESCE(effect_kind,'unknown')<>'read' AND state='claimed'`).run(reason, now, runId);
+        tx.prepare(`UPDATE tool_invocations SET state='cancelled', error_code=?, updated_at=? WHERE run_id=? AND (state='awaiting_approval' OR (effect_kind='read' AND state='claimed'))`).run(reason, now, runId);
+        return !!tx.prepare(`SELECT id FROM tool_invocations WHERE run_id=? AND COALESCE(effect_kind,'unknown')<>'read' AND state='unknown' LIMIT 1`).get(runId);
+    }
+
+    /** 中断后在同一事务中收口任务、阶段及副作用账本。返回是否进入可尝试重试的失败状态。 */
+    private finalizeInterruptedRun(runId: string, attemptId: string | undefined, reason: string, extra: Record<string, unknown> = {}): boolean {
         const now = new Date().toISOString();
-        this.db.db.prepare(`UPDATE attempts SET status='failed', error_code=?, updated_at=? WHERE id=? AND status IN ('running','pending')`).run(stopReason, now, attemptId);
-        this.db.db.prepare(`UPDATE phase_tasks SET status='failed', updated_at=? WHERE id=(SELECT phase_task_id FROM attempts WHERE id=?) AND status='running'`).run(now, attemptId);
-        // 先判未确认写入（claimed/unknown的非read效果）再清理：claimed调用无runner后永远不会有结果
-        const unresolved = this.db.db.prepare(`SELECT id FROM tool_invocations WHERE run_id=? AND COALESCE(effect_kind,'unknown')<>'read' AND state IN ('claimed','unknown') LIMIT 1`).get(runId);
-        this.db.db.prepare(`UPDATE approvals SET state='cancelled', cancellation_reason=?, updated_at=? WHERE state='pending' AND invocation_id IN (SELECT id FROM tool_invocations WHERE run_id=?)`).run(stopReason, now, runId);
-        this.db.db.prepare(`UPDATE tool_invocations SET state='cancelled', error_code=?, updated_at=? WHERE run_id=? AND state IN ('awaiting_approval','claimed')`).run(stopReason, now, runId);
-        if (unresolved) {
-            this.db.db.prepare(`UPDATE runs SET status='needs_reconciliation', updated_at=? WHERE id=? AND status NOT IN ('succeeded','failed','cancelled')`).run(now, runId);
-            this.emit(runId, 'run.needs_reconciliation', { reason: stopReason }, 'public');
-        }
-        else {
-            this.db.db.prepare(`UPDATE runs SET status='failed', ended_at=?, stop_reason=?, updated_at=? WHERE id=? AND status NOT IN ('succeeded','failed','cancelled')`).run(now, stopReason, now, runId);
-        }
+        const result = this.db.tx(tx => {
+            if (!tx.prepare(`SELECT id FROM runs WHERE id=? AND status IN ('created','running','waiting_approval')`).get(runId)) return;
+            if (attemptId) {
+                tx.prepare(`UPDATE attempts SET status='failed', error_code=?, updated_at=? WHERE id=? AND status IN ('running','pending')`).run(reason, now, attemptId);
+                tx.prepare(`UPDATE phase_tasks SET status='failed', updated_at=? WHERE id=(SELECT phase_task_id FROM attempts WHERE id=?) AND status='running'`).run(now, attemptId);
+            }
+            const unresolved = this.settleInterruptedInvocations(tx, runId, reason, now);
+            tx.prepare(`UPDATE runs SET status=?, ended_at=?, stop_reason=?, updated_at=? WHERE id=?`).run(unresolved ? 'needs_reconciliation' : 'failed', unresolved ? null : now, reason, now, runId);
+            return unresolved ? 'needs_reconciliation' : 'failed';
+        });
+        if (result === 'needs_reconciliation') this.emit(runId, 'run.needs_reconciliation', { reason }, 'public', attemptId);
+        if (result === 'failed') this.emit(runId, 'run.failed', { error: reason, ...extra }, 'public', attemptId);
+        return result === 'failed';
     }
 
     private async failRun(runId: string, code: string): Promise<void> {
-        const now = new Date().toISOString();
-        this.db.db.prepare(`UPDATE runs SET status='failed', ended_at=?, stop_reason=?, updated_at=? WHERE id=? AND status='running'`).run(now, code, now, runId);
-        this.emit(runId, 'run.failed', { error: code }, 'public');
         const active = this.active.get(runId);
-        if (active) await this.cancelRun(runId, code);
+        if (active) {
+            this.memoryLifecycle.cancel(active.attemptId); active.memoryScope = undefined;
+            this.userQuestions.cancelRun(runId, code);
+            this.opts.registry.cancelInflight(active.attemptId);
+            this.opts.tickets.revoke(active.attemptId);
+            active.abort.abort();
+            this.cleanupProcessGroup(active, 'SIGTERM');
+            this.active.delete(runId);
+        }
+        this.finalizeInterruptedRun(runId, active?.attemptId, code);
     }
 
     /** 凭据变化（vault清除/登出/配置停用改端点）：受影响attempt的请求中断→Run等待输入（§7）。 */
@@ -1759,6 +1779,7 @@ export class Supervisor {
         try{this.startAttempt(runId,attemptId,sessionId,config,grant,regenerate?'regenerate':'resume');}
         catch(error){
             this.db.db.prepare(`UPDATE attempts SET status='failed',error_code='RUNNER_SPAWN_FAILED',updated_at=? WHERE id=?`).run(now,attemptId);
+            this.db.db.prepare(`UPDATE phase_tasks SET status='failed',updated_at=? WHERE id=? AND status='running'`).run(now,attempt.phase_task_id);
             this.db.db.prepare(`UPDATE runs SET status='failed',ended_at=?,stop_reason='RUNNER_SPAWN_FAILED',updated_at=? WHERE id=?`).run(now,now,runId);
             this.emit(runId,'run.failed',{error:'RUNNER_SPAWN_FAILED'},'public');
             throw new ApiError('SANDBOX_UNAVAILABLE','重试启动失败，原任务和历史已保留');
@@ -1813,12 +1834,19 @@ export class Supervisor {
                 .run(attemptId, phaseTask.id, (attemptRow?.number ?? 0) + 1, now, now);
         });
         this.emit(runId, 'run.resumed', { attemptId, fromAttemptId: attemptRow?.id ?? null }, 'public');
-        this.startAttempt(runId, attemptId, sessionId, config, grant, 'resume');
+        try {
+            this.startAttempt(runId, attemptId, sessionId, config, grant, 'resume');
+        } catch (error) {
+            const failure = error instanceof ApiError ? error : new ApiError('SANDBOX_UNAVAILABLE', '恢复启动失败，原任务和历史已保留');
+            const code = error instanceof ApiError ? error.code : 'RUNNER_SPAWN_FAILED';
+            this.finalizeInterruptedRun(runId, attemptId, code, { message: failure.message, retryable: false });
+            throw failure;
+        }
         return { attemptId };
     }
 
     /** 崩溃恢复：启动时对非终态Run核对（§7恢复表简化投影：无活动worker即失联）。
-     * 有未确认写入（claimed/unknown的非read效果）→needs_reconciliation（人工核对，可停止后重试）；
+     * 有未确认写入（claimed/unknown的非read效果）→needs_reconciliation（保留未确认记录，阻止原地重试）；
      * 否则→failed+INTERRUPTED_RESTART（原地重试入口直接可用）。此前一律置needs_reconciliation
      * 且无任何转出路径，重启后所有中断任务连同会话一起卡死。 */
     recoverAtStartup(): void {
@@ -1832,17 +1860,18 @@ export class Supervisor {
         for (const row of rows) {
             this.db.db.prepare("UPDATE context_checkpoints SET state='rejected',updated_at=? WHERE run_id=? AND state='proposed'").run(now,row.id);
             if (row.status === 'waiting_input') continue;
-            const unresolved = this.db.db.prepare(`SELECT id FROM tool_invocations WHERE run_id=? AND COALESCE(effect_kind,'unknown')<>'read' AND state IN ('claimed','unknown') LIMIT 1`).get(row.id);
-            this.db.db.prepare(`UPDATE attempts SET status='failed', error_code='INTERRUPTED_RESTART', updated_at=? WHERE status IN ('running','pending') AND phase_task_id IN (SELECT id FROM phase_tasks WHERE run_id=?)`).run(now, row.id);
-            this.db.db.prepare(`UPDATE phase_tasks SET status='failed', updated_at=? WHERE run_id=? AND status='running'`).run(now, row.id);
-            this.db.db.prepare(`UPDATE approvals SET state='cancelled', cancellation_reason='INTERRUPTED_RESTART', updated_at=? WHERE state='pending' AND invocation_id IN (SELECT id FROM tool_invocations WHERE run_id=?)`).run(now, row.id);
-            this.db.db.prepare(`UPDATE tool_invocations SET state='cancelled', error_code='INTERRUPTED_RESTART', updated_at=? WHERE run_id=? AND state IN ('awaiting_approval','claimed')`).run(now, row.id);
-            if (unresolved) {
-                this.db.db.prepare(`UPDATE runs SET status='needs_reconciliation', updated_at=? WHERE id=?`).run(now, row.id);
+            const unresolved = this.db.tx(tx => {
+                tx.prepare(`UPDATE attempts SET status='failed', error_code='INTERRUPTED_RESTART', updated_at=? WHERE status IN ('running','pending') AND phase_task_id IN (SELECT id FROM phase_tasks WHERE run_id=?)`).run(now, row.id);
+                tx.prepare(`UPDATE phase_tasks SET status='failed', updated_at=? WHERE run_id=? AND status='running'`).run(now, row.id);
+                const unknown = this.settleInterruptedInvocations(tx, row.id, 'INTERRUPTED_RESTART', now);
+                if (!unknown || row.status !== 'needs_reconciliation') {
+                    tx.prepare(`UPDATE runs SET status=?, ended_at=?, stop_reason=?, updated_at=? WHERE id=?`).run(unknown ? 'needs_reconciliation' : 'failed', unknown ? null : now, 'INTERRUPTED_RESTART', now, row.id);
+                }
+                return unknown;
+            });
+            if (unresolved && row.status !== 'needs_reconciliation') {
                 this.emit(row.id, 'run.needs_reconciliation', { reason: 'INTERRUPTED_RESTART' }, 'public');
-            }
-            else {
-                this.db.db.prepare(`UPDATE runs SET status='failed', ended_at=?, stop_reason='INTERRUPTED_RESTART', updated_at=? WHERE id=?`).run(now, now, row.id);
+            } else if (!unresolved) {
                 this.emit(row.id, 'run.failed', { error: 'INTERRUPTED_RESTART' }, 'public');
             }
         }

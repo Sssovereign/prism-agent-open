@@ -126,6 +126,10 @@ export function registerProjectRoutes(app: FastifyInstance, db: Db, auth: AuthEx
     if (!row) return fail(req, reply, 'NOT_FOUND', '对象不存在或无权访问');
     const body = req.body as { name?: string; archived?: boolean; pinned?: boolean; approvalMode?:ApprovalMode; folders?: ReplaceFolderInput[] };
     const now = new Date().toISOString();
+    const name = body.name !== undefined ? body.name.trim() : row.name;
+    if (!name) return fail(req, reply, 'VALIDATION_FAILED', '项目名不能为空');
+    const archivedAt = body.archived === undefined ? row.archived_at : (body.archived ? row.archived_at ?? now : null);
+    if (body.archived && db.db.prepare("SELECT id FROM runs WHERE project_id=? AND status NOT IN ('succeeded','failed','cancelled') LIMIT 1").get(row.id)) return fail(req,reply,'RESOURCE_BUSY','请先停止此项目的任务，再归档');
     if (body.folders !== undefined) {
       for (const folder of body.folders) {
         if (!folder.grantId && !(folder.pickerTicket && folder.nonce)) return fail(req, reply, 'VALIDATION_FAILED', '文件夹条目须为保留授权（grantId）或新选票据（pickerTicket+nonce）');
@@ -133,10 +137,6 @@ export function registerProjectRoutes(app: FastifyInstance, db: Db, auth: AuthEx
       // 整表替换绑定；票据校验/冲突检查/软撤销都在事务内，失败即回滚。
       picker.replaceRoots(userId, row.id, body.folders);
     }
-    const name = body.name !== undefined ? body.name.trim() : row.name;
-    if (!name) return fail(req, reply, 'VALIDATION_FAILED', '项目名不能为空');
-    const archivedAt = body.archived === undefined ? row.archived_at : (body.archived ? row.archived_at ?? now : null);
-    if (body.archived && db.db.prepare("SELECT id FROM runs WHERE project_id=? AND status NOT IN ('succeeded','failed','cancelled') LIMIT 1").get(row.id)) return fail(req,reply,'RESOURCE_BUSY','请先停止此项目的任务，再归档');
     const pin = db.db.prepare('SELECT pinned_at FROM projects WHERE id=?').get(row.id) as {pinned_at:string|null};
     const pinnedAt = body.pinned === undefined ? pin.pinned_at : body.pinned ? pin.pinned_at ?? now : null;
     db.tx(tx => tx.prepare('UPDATE projects SET name = ?, archived_at = ?, pinned_at=?, approval_mode=?, updated_at = ? WHERE id = ?')

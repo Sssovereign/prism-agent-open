@@ -1,4 +1,5 @@
-import type { ResearchRecord, ResearchReport, ResearchSubject, ResearchView } from '../../contracts/research.js';
+import { RESEARCH_TEXT_MAX, type ResearchRecord, type ResearchReport, type ResearchSubject, type ResearchView } from '../../contracts/research.js';
+export { effectiveJuryObjective } from '../../contracts/research.js';
 
 /** 研究面板的纯视图逻辑：阶段导航、主张回应定位、输入视野分类。node:test 可直接验证。 */
 
@@ -58,8 +59,89 @@ export function storedClaims(record: ResearchRecord): Array<{ id: string; text: 
 export function reviewSubjectFor(report: ResearchReport, objective: string, claim?: string): ResearchSubject {
 	const candidate = report.decision?.candidates.find(item => item.id === report.disposition?.candidateId)?.text;
 	if (!claim && report.subject) return report.subject;
-	const content = claim || candidate || objective;
-	return { title: (candidate && !claim ? candidate : objective || content).slice(0, 200), content: content.slice(0, 20_000) };
+	if (claim) return { title: (objective || claim).slice(0, 200), content: claim.slice(0, 20_000) };
+	if (candidate) return { title: candidate.slice(0, 200), content: candidate.slice(0, 20_000) };
+	// 无决策辩论：被复核的是主持结论本身（摘要+正文，用户可改）；陪审初判视野仍不含主持记录。
+	const summary = report.summary?.trim() ?? '', text = report.text?.trim() ?? '';
+	const conclusion = [summary, text].filter((part, index, all) => part && all.indexOf(part) === index).join('\n\n');
+	const content = conclusion || objective;
+	return { title: (objective || content).slice(0, 200), content: content.slice(0, 20_000) };
+}
+
+/** 评审草稿就绪：被评对象标题+材料非空，且至少一项非空标准（与后端 freezeProtocolConfig 下限一致）。 */
+export function juryDraftIssue(subject: { title: string; content: string } | null | undefined, criteria: Array<{ text: string }>): 'subject' | 'criteria' | null {
+	if (!subject?.title.trim() || !subject.content.trim()) return 'subject';
+	if (!criteria.some(criterion => criterion.text.trim())) return 'criteria';
+	return null;
+}
+
+export interface ResearchCriterionDraft { text: string; mustHave: boolean }
+export const JURY_CRITERIA_MAX = 12;
+const JURY_CRITERION_TEXT_MAX = 2000;
+
+export const JURY_CRITERIA_TEMPLATES = [
+  { id: 'proposal', criteria: [
+    {text:'核心目标与约束一致',mustHave:true},
+    {text:'关键假设有可核查依据',mustHave:true},
+    {text:'主要风险与回退方案明确',mustHave:true},
+    {text:'边界条件与成本评估完整',mustHave:false},
+  ] },
+  { id: 'research', criteria: [
+    {text:'核心结论有可核查原始数据支撑',mustHave:true},
+    {text:'反证与下行风险已充分计入',mustHave:true},
+    {text:'关键假设的敏感性与失效条件明确',mustHave:true},
+    {text:'信息来源无明显单一偏差',mustHave:false},
+  ] },
+  { id: 'delivery', criteria: [
+    {text:'覆盖全部已确认需求项',mustHave:true},
+    {text:'主要失败场景与恢复路径已处理',mustHave:true},
+    {text:'没有未声明的破坏性变更或遗漏',mustHave:false},
+  ] },
+] as const satisfies ReadonlyArray<{id:string;criteria:ReadonlyArray<ResearchCriterionDraft>}>;
+
+export function appendCriteriaTemplate(draft: ResearchCriterionDraft[], template: ReadonlyArray<ResearchCriterionDraft>) {
+  const filled = draft.filter(item => item.text.trim());
+  const used = new Set(filled.map(item => item.text.trim()));
+  const fresh = template.filter(item => !used.has(item.text));
+  const remaining = Math.max(0, JURY_CRITERIA_MAX - filled.length);
+  return {criteria:[...filled,...fresh.slice(0,remaining).map(item => ({...item}))], remaining, overflow:fresh.length > remaining};
+}
+
+export function reviewCriteriaFor(report: ResearchReport): ResearchCriterionDraft[] {
+  const collected = new Map<string, ResearchCriterionDraft>();
+  function add(value: string, mustHave: boolean) {
+    const text = value.trim().slice(0, JURY_CRITERION_TEXT_MAX);
+    if (!text) return;
+    const existing = collected.get(text);
+    if (existing) existing.mustHave ||= mustHave;
+    else if (collected.size < JURY_CRITERIA_MAX) collected.set(text, {text,mustHave});
+  }
+  function addItems(value: string | undefined, mustHave: boolean) {
+    value?.split(/[;；\r\n]+/).forEach(item => add(item,mustHave));
+  }
+  if (report.mode === 'jury') report.criteria?.forEach(item => add(item.text,item.mustHave));
+  const disposition = report.mode === 'debate' ? report.disposition : undefined;
+  if (disposition?.kind === 'adopt') addItems(disposition.hardConstraints,true);
+  if (disposition?.kind === 'trial') {
+    addItems(disposition.successCriteria,true);
+    addItems(disposition.scope,false);
+    addItems(disposition.reEvalTrigger,false);
+  }
+  if (disposition?.kind === 'defer') {
+    addItems(disposition.missingEvidence,true);
+    addItems(disposition.reDecisionConditions,true);
+  }
+  if (collected.size < 2) report.limitations.filter(item => item.trim()).slice(0,2).forEach(item => add(`核查限制项：${item.trim()}`,false));
+  if (!collected.size) {
+    add('核心结论与关键依据可由现有资料逐字核实',true);
+    add('结论充分回应了主要反证与风险',true);
+  }
+  return [...collected.values()];
+}
+
+export function jurySubjectFromReply(text: string): { subject: ResearchSubject; truncated: boolean } {
+  const title = text.split(/\r?\n/).find(line => line.trim())?.trim() ?? '';
+  return {subject:{title:title.slice(0,200),content:text.slice(0,RESEARCH_TEXT_MAX)},truncated:text.length>RESEARCH_TEXT_MAX};
 }
 
 /** 发言记录JSON安全取摘要：output.summary优先，回退正文前段。 */

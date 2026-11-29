@@ -41,7 +41,7 @@ async function close() {
   deadline.unref();
   await workbench.close();
   desktopBrowser.close();
-  process.disconnect?.();
+  if (process.connected) process.disconnect();
 }
 const barrier = workbench.product.updateBarrier;
 process.on('message', message => {

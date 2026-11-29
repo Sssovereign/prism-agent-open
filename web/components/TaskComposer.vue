@@ -90,7 +90,9 @@ const projectOptions = computed<ComposerSelectOption[]>(() => props.projects.map
 
 // 任务窗口思考强度：档位展示与调整统一在模型菜单内（上游合并菜单语义），''=跟随设置档位
 const selectedComposerModel = computed(() => {
-  const [configId, modelId] = props.binding.split(':');
+  const sep = props.binding.indexOf(':');
+  if (sep <= 0) return null;
+  const configId = props.binding.slice(0, sep), modelId = props.binding.slice(sep + 1);
   if (!configId || !modelId) return null;
   const config = props.configs.find(c => c.id === configId);
   return config?.models.find(m => m.modelId === modelId && m.enabled) ?? null;
@@ -399,7 +401,7 @@ const sendDisabledReason = computed(() => {
   if (props.attachmentUploading) return t('composer.uploadingImages');
   if ((props.attachments?.length ?? 0) > 0 && props.visionSupported === false) return t('composer.send.noVisionRemove');
   if (props.busy) return t('composer.busySubmitting');
-  if (!props.objective.trim()) return t('composer.send.empty');
+  if (!props.objective.trim() && !(props.newTask && props.mode==='jury')) return t('composer.send.empty');
   if (realMode.value && props.submitDisabled === true) return t('composer.send.notReady');
   return '';
 });

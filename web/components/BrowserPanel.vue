@@ -18,20 +18,47 @@ const navError = ref('');
 let observer: ResizeObserver | null = null;
 let pollTimer: number | null = null;
 let syncTimer: number | null = null;
-let visible = false;
+let disposed = false;
+let panelInFlight = false;
+let queuedVisible: boolean | null = null;
+let panelSyncFailed = false;
 
+function wantsPanel(): boolean {
+  return !disposed && props.active && !props.suppressed && !!host.value;
+}
+
+// 严格串行化面板显隐请求（single-flight + latest-intent）：
+// 任意时刻最多一个请求在途，避免慢「显示」请求乱序晚于「隐藏」到达宿主而重新盖住弹窗。
 async function sendPanel(visibleNow: boolean): Promise<void> {
-  if (available.value !== true || !host.value) return;
-  const rect = host.value.getBoundingClientRect();
+  if (available.value !== true) return;
+  if (panelInFlight) {
+    queuedVisible = visibleNow;
+    return;
+  }
+  panelInFlight = true;
+  let next: boolean | null = visibleNow;
   try {
-    const panel = await v1<{ visible: boolean; url?: string; title?: string }>('/api/v1/browser/panel', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ visible: visibleNow, ...(visibleNow ? { rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } } : {}) }),
-    });
-    visible = panel.visible;
-    if (panel.visible) page.value = { url: panel.url, title: panel.title };
-  } catch { /* 面板同步失败由下一轮轮询纠正 */ }
+    while (next !== null) {
+      const target = next;
+      queuedVisible = null;
+      const shouldShow = target && wantsPanel();
+      const rect = shouldShow && host.value ? host.value.getBoundingClientRect() : null;
+      try {
+        const panel = await v1<{ visible: boolean; url?: string; title?: string }>('/api/v1/browser/panel', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ visible: shouldShow, ...(rect ? { rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } } : {}) }),
+        });
+        panelSyncFailed = false;
+        if (!disposed && queuedVisible === null && panel.visible) {
+          page.value = { url: panel.url, title: panel.title };
+        }
+      } catch { panelSyncFailed = true; }
+      next = queuedVisible;
+    }
+  } finally {
+    panelInFlight = false;
+  }
 }
 
 // ResizeObserver 高频回调：尾随去抖后重新贴矩形
@@ -44,9 +71,12 @@ async function refreshState() {
   if (available.value === false) return;
   try {
     const info = await v1<{ available: boolean; panel: { visible: boolean; url?: string; title?: string } | null }>('/api/v1/browser');
+    if (disposed) return;
     available.value = info.available;
     if (info.panel) page.value = { url: info.panel.url, title: info.panel.title };
-  } catch { available.value = false; }
+    const desired = wantsPanel();
+    if (!panelInFlight && (panelSyncFailed || desired !== (info.panel?.visible ?? false))) void sendPanel(desired);
+  } catch { /* 保留最近一次状态，继续轮询宿主 */ }
 }
 
 // —— 工具栏（R3） ——
@@ -87,27 +117,28 @@ function reload() { const url = page.value.url; if (url) void runCommand('naviga
 function goBack() { void runCommand('back'); }
 
 watch(() => props.active, active => {
-  if (active) void sendPanel(true);
-  else if (visible) void sendPanel(false);
+  if (active && !props.suppressed) void sendPanel(true);
+  else void sendPanel(false);
 });
 watch(() => props.suppressed, suppressed => {
-  if (suppressed) { if (visible) void sendPanel(false); }
+  if (suppressed) void sendPanel(false);
   else if (props.active) void sendPanel(true);
 });
 
 onMounted(async () => {
   await refreshState();
+  if (disposed) return;
   urlDraft.value = page.value.url ?? '';
   observer = new ResizeObserver(() => { if (props.active && !props.suppressed) scheduleSync(); });
   if (host.value) observer.observe(host.value);
   pollTimer = window.setInterval(() => void refreshState(), 2500);
-  if (props.active && !props.suppressed) void sendPanel(true);
 });
 onBeforeUnmount(() => {
+  disposed = true;
   observer?.disconnect();
   if (pollTimer !== null) window.clearInterval(pollTimer);
   if (syncTimer !== null) window.clearTimeout(syncTimer);
-  if (visible) void sendPanel(false);
+  void sendPanel(false);
 });
 </script>
 

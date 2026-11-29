@@ -68,7 +68,7 @@ export function registerSidebarRoutes(app:FastifyInstance,db:Db,auth:AuthExtract
   app.get('/api/v1/sidebar',async(req,reply)=>{
     const uid=auth(req).userId;
     const projects=db.db.prepare(`SELECT p.id,p.name,p.archived_at AS archivedAt,p.pinned_at AS pinnedAt,p.sidebar_position AS position,p.approval_mode AS approvalMode,
-      (SELECT g.canonical_root FROM workspace_grants g WHERE g.project_id=p.id AND g.revoked_at IS NULL ORDER BY g.created_at DESC LIMIT 1) AS root
+      (SELECT g.canonical_root FROM workspace_grants g WHERE g.project_id=p.id AND g.revoked_at IS NULL ORDER BY g.is_primary DESC,g.created_at DESC,g.id DESC LIMIT 1) AS root
       FROM projects p WHERE owner_user_id=? ORDER BY p.pinned_at IS NULL,p.sidebar_position,p.created_at DESC,p.id`).all(uid) as unknown as Array<Record<string,unknown>>;
     const tasks=db.db.prepare(`SELECT c.id,c.project_id AS projectId,c.title,c.mode,c.pinned_at AS pinnedAt,c.archived_at AS archivedAt,c.unread_at AS unreadAt,c.sidebar_group_id AS groupId,
       c.updated_at AS updatedAt,r.id AS runId,r.status,r.created_at AS createdAt,
@@ -78,7 +78,7 @@ export function registerSidebarRoutes(app:FastifyInstance,db:Db,auth:AuthExtract
       WHERE p.owner_user_id=? ORDER BY c.pinned_at IS NULL,c.updated_at DESC,c.id`).all(uid);
     const groups=db.db.prepare('SELECT id,name FROM sidebar_groups WHERE owner_user_id=? ORDER BY created_at,id').all(uid);
     // Same path privacy policy as grant views: never return the canonical absolute root.
-    return ok(req,reply,{projects:projects.map(({root,...p})=>({...p,folderName:typeof root==='string'?root.split('/').filter(Boolean).at(-1)||'本地文件夹':null})),tasks,groups});
+    return ok(req,reply,{projects:projects.map(({root,...p})=>({...p,folderName:typeof root==='string'?root.split(/[\\/]+/).filter(Boolean).at(-1)||'本地文件夹':null})),tasks,groups});
   });
   app.patch<{Params:{id:string};Body:{title?:string;pinned?:boolean;archived?:boolean;unread?:boolean;readThrough?:string;groupId?:string|null}}>('/api/v1/conversations/:id',{schema:{body:{type:'object',minProperties:1,additionalProperties:false,properties:props}}},async(req,reply)=>{
     const uid=auth(req).userId;

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, lstatSync, realpathSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import type { Db } from '../storage/db.js';
 import { ApiError } from '../../contracts/errors.js';
 import type { FileRewindPreview } from '../../contracts/deliverables.js';
@@ -33,7 +33,7 @@ function current(path: string): { bytes: Buffer | null; mode: number } {
 }
 function canonicalTarget(c: Change): string {
   const path = resolveAgentPath(c.canonical_root, c.relative_path);
-  const target = join(realpathSync(dirname(path)), path.slice(dirname(path).length + 1));
+  const target = join(realpathSync(dirname(path)), basename(path));
   // 修改软链的旧记录缺少目标身份，不能猜测原始目标；新记录仍需确保父目录未换向。
   if (c.target_path && resolve(c.target_path) !== target) throw new Error('unsupported_checkpoint');
   if (!c.target_path && target !== resolve(path)) throw new Error('unsupported_checkpoint');
@@ -58,7 +58,7 @@ export function prepareFileRewind(db: Db, dataDir: string, runId: string): { pre
     FROM change_records cr LEFT JOIN publications p ON p.id=cr.publication_id
     JOIN workspace_grants g ON g.id=cr.grant_id WHERE cr.run_id=? AND cr.state='applied' ORDER BY cr.rowid`).all(runId) as unknown as Change[];
   const preview: FileRewindPreview = { canApply: false, previewToken: '', reverted: records.length > 0 && records.every(c => c.reverted_at), safeFiles: [], unsafeFiles: [], ignoredFiles: [] };
-  const bash = db.db.prepare("SELECT count(*) AS n FROM tool_invocations WHERE run_id=? AND tool_name='bash' AND state IN ('succeeded','unknown','running')").get(runId) as { n: number };
+  const bash = db.db.prepare("SELECT count(*) AS n FROM tool_invocations WHERE run_id=? AND tool_name='bash' AND state IN ('succeeded','unknown','claimed','running')").get(runId) as { n: number };
   if (bash.n) preview.ignoredFiles.push({ path: 'bash / shell', operationCount: bash.n, reason: 'bash_ignored' });
   const groups = new Map<string, Change[]>(), plans: Plan[] = [];
   for (const c of records.filter(c => !c.reverted_at)) {

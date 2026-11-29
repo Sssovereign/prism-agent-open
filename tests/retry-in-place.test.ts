@@ -86,7 +86,7 @@ test('白名单外错误不自动重建；同run最多2次自动重建',async t=
  const f=await fixture(t),fail=(code:string)=>{f.db.prepare("UPDATE runs SET status='running' WHERE id=?").run(f.runId);(f.fx.supervisor as unknown as {failRunningRun:(runId:string,attemptId:string,code:string)=>void}).failRunningRun(f.runId,f.attempt(),code);};
  fail('CREDENTIAL_REQUIRED');
  assert.deepEqual(supervisorEvents(f.db,f.runId),[],'凭据类错误不排期');
- const deadline=Date.now()+150;await new Promise(r=>setTimeout(r,deadline));
+ await new Promise(r=>setTimeout(r,150));
  assert.equal(f.starts(),1);
  for(let i=0;i<2;i++)fail('PROVIDER_ERROR');
  assert.equal(supervisorEvents(f.db,f.runId).filter(e=>e.type==='run.retry_scheduled').length,2);
@@ -100,7 +100,7 @@ test('单主规则：手动重试与取消让位，到点静默放弃',async t=>
  const f=await fixture(t),first=f.attempt(),sup=f.fx.supervisor as unknown as {failRunningRun:(runId:string,attemptId:string,code:string)=>void};
  sup.failRunningRun(f.runId,first,'MODEL_TIMEOUT');
  assert.equal((await f.retry(first)).statusCode,200,'手动重试立即生效');
- const deadline=Date.now()+400;await new Promise(r=>setTimeout(r,deadline));
+ await new Promise(r=>setTimeout(r,400));
  assert.equal(f.starts(),2,'自动重建让位，不叠加');
  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM attempts').get()!.n,2);
  // 取消路径同样清理（failed是终态，cancelRun早退但先清排期）
@@ -140,6 +140,17 @@ test('研究run瞬态失败纳入自动重建：分流research.retry只重跑失
  failPhase();
  assert.equal(supervisorEvents(f.db,runId).filter(e=>e.type==='run.retry_scheduled').length,2,'第3次不再排期');
  assert.equal(attemptCount(),3);
+ const waiting = attempt();
+ const phase = String(f.db.prepare('SELECT phase_task_id FROM attempts WHERE id=?').get(waiting)!.phase_task_id);
+ const invocation = randomUUID(), stamp = new Date().toISOString();
+ f.db.prepare("UPDATE runs SET status='running' WHERE id=?").run(runId);
+ f.db.prepare("INSERT INTO tool_invocations(id,run_id,phase_task_id,attempt_id,call_key,tool_name,tool_version,args_hash,state,effect_kind,created_at,updated_at) VALUES (?,?,?,?,?,'bash','v1','h','claimed','process',?,?)").run(invocation,runId,phase,waiting,invocation,stamp,stamp);
+ failPhase();
+ assert.equal(f.db.prepare('SELECT status FROM runs WHERE id=?').get(runId)!.status,'needs_reconciliation');
+ assert.equal(f.db.prepare('SELECT state FROM tool_invocations WHERE id=?').get(invocation)!.state,'unknown');
+ assert.equal(await f.fx.supervisor.cancelRun(runId,'user_requested'),true);
+ await assert.rejects(f.fx.supervisor.retryFailedRun(runId,f.uid,f.session,waiting),{code:'RECONCILIATION_REQUIRED'});
+ assert.equal(attemptCount(),3);
 });
 
 test('停机取消已排期的自动重试', async t => {
@@ -158,4 +169,79 @@ test('停机取消已排期的自动重试', async t => {
  await supervisor.stop();
  assert.equal(f.starts(), 1);
  assert.deepEqual(supervisorEvents(f.db, f.runId).map(event => event.type), ['run.retry_scheduled']);
+});
+
+for (const [interruption, reason] of [
+ ['执行通道断开', 'WORKER_CHANNEL_CLOSED'],
+ ['等待审批时执行器退出', 'RUNNER_EXITED'],
+ ['服务重启', 'INTERRUPTED_RESTART'],
+] as const) test(`${interruption}时未确认写入保留为unknown，停止后仍阻止原地重试`, async t => {
+ const f = await fixture(t);
+ const attempt = f.attempt();
+ const phase = String(f.db.prepare('SELECT phase_task_id FROM attempts WHERE id=?').get(attempt)!.phase_task_id);
+ const now = new Date().toISOString();
+ f.db.prepare("UPDATE runs SET status='running', ended_at=NULL, stop_reason=NULL WHERE id=?").run(f.runId);
+ f.db.prepare("UPDATE phase_tasks SET status='running' WHERE id=?").run(phase);
+ f.db.prepare("UPDATE attempts SET status='running', error_code=NULL WHERE id=?").run(attempt);
+ const writeId = randomUUID(), readId = randomUUID(), approvalInvId = randomUUID();
+ f.db.prepare("INSERT INTO tool_invocations(id,run_id,phase_task_id,attempt_id,call_key,tool_name,tool_version,args_hash,redacted_args_json,state,effect_kind,created_at,updated_at) VALUES (?,?,?,?,?,'write_file','v1','h1','{}','claimed','fs_write',?,?)").run(writeId, f.runId, phase, attempt, writeId, now, now);
+ f.db.prepare("INSERT INTO tool_invocations(id,run_id,phase_task_id,attempt_id,call_key,tool_name,tool_version,args_hash,redacted_args_json,state,effect_kind,created_at,updated_at) VALUES (?,?,?,?,?,'read_file','v1','h2','{}','claimed','read',?,?)").run(readId, f.runId, phase, attempt, readId, now, now);
+ f.db.prepare("INSERT INTO tool_invocations(id,run_id,phase_task_id,attempt_id,call_key,tool_name,tool_version,args_hash,redacted_args_json,state,effect_kind,created_at,updated_at) VALUES (?,?,?,?,?,'delete_file','v1','h3','{}','awaiting_approval','fs_write',?,?)").run(approvalInvId, f.runId, phase, attempt, approvalInvId, now, now);
+ f.db.prepare("INSERT INTO approvals(id,invocation_id,owner_user_id,policy_version,state,expires_at,created_at,updated_at) VALUES (?,?,?,'test','pending',?,?,?)").run(randomUUID(), approvalInvId, f.uid, now, now, now);
+ const supervisor = f.fx.supervisor as unknown as {
+  failRun(runId: string, code: string): Promise<void>;
+  onRunnerExit(active: { runId: string; attemptId: string; status: string }, code: number | null, signal: string, stderr: string): void;
+  recoverAtStartup(): void;
+ };
+ if (reason === 'WORKER_CHANNEL_CLOSED') {
+  await supervisor.failRun(f.runId, reason);
+ } else if (reason === 'RUNNER_EXITED') {
+  f.db.prepare("UPDATE runs SET status='waiting_approval' WHERE id=?").run(f.runId);
+  supervisor.onRunnerExit({ runId: f.runId, attemptId: attempt, status: 'running' }, null, 'SIGKILL', '');
+ } else {
+  supervisor.recoverAtStartup();
+  supervisor.recoverAtStartup();
+ }
+ const stopped = f.db.prepare('SELECT status,stop_reason FROM runs WHERE id=?').get(f.runId)!;
+ assert.equal(stopped.status, 'needs_reconciliation');
+ assert.equal(stopped.stop_reason, reason);
+ assert.equal(f.db.prepare('SELECT state FROM tool_invocations WHERE id=?').get(writeId)!.state, 'unknown');
+ assert.equal(f.db.prepare('SELECT state FROM tool_invocations WHERE id=?').get(readId)!.state, 'cancelled');
+ assert.equal(f.db.prepare('SELECT state FROM tool_invocations WHERE id=?').get(approvalInvId)!.state, 'cancelled');
+ assert.equal(f.db.prepare('SELECT state FROM approvals WHERE invocation_id=?').get(approvalInvId)!.state, 'cancelled');
+ const events = f.db.prepare("SELECT type FROM run_events WHERE run_id=? AND type IN ('run.needs_reconciliation','run.failed') ORDER BY seq").all(f.runId);
+ assert.deepEqual(events.map(row => row.type), ['run.needs_reconciliation']);
+ assert.equal(await f.fx.supervisor.cancelRun(f.runId, 'user_requested'), true);
+ assert.equal(f.db.prepare('SELECT status FROM runs WHERE id=?').get(f.runId)!.status, 'cancelled');
+ const retried = await f.retry(attempt);
+ assert.equal(retried.statusCode, 409, retried.body);
+ assert.equal(retried.json().error.code, 'RECONCILIATION_REQUIRED');
+ assert.equal(f.attempt(), attempt);
+});
+
+test('恢复启动中途抛错时，runs、attempts 与 phase_tasks 均同步进入 failed', async t => {
+ const f = await fixture(t);
+ const attempt = f.attempt();
+ const phase = String(f.db.prepare('SELECT phase_task_id FROM attempts WHERE id=?').get(attempt)!.phase_task_id);
+ const now = new Date().toISOString();
+ f.db.prepare("UPDATE runs SET status='waiting_input', stop_reason='CREDENTIAL_REQUIRED', ended_at=NULL, updated_at=? WHERE id=?").run(now, f.runId);
+ f.db.prepare("UPDATE phase_tasks SET status='pending' WHERE id=?").run(phase);
+ f.fx.supervisor.startAttempt = () => {
+  f.db.prepare("UPDATE phase_tasks SET status='running' WHERE id=?").run(phase);
+  throw new Error('synthetic resume start failure');
+ };
+ const result = await f.fx.app.inject({method:'POST',url:`/api/v1/runs/${f.runId}/resume`,headers:f.headers,payload:{reasonVersion:JSON.stringify(['CREDENTIAL_REQUIRED', now])}});
+ assert.equal(result.statusCode, 422, result.body);
+ assert.equal(result.json().error.code, 'SANDBOX_UNAVAILABLE');
+ assert.match(result.json().error.message, /原任务和历史已保留/);
+ assert.equal(f.db.prepare('SELECT status FROM runs WHERE id=?').get(f.runId)!.status, 'failed');
+ assert.equal(f.db.prepare('SELECT status FROM phase_tasks WHERE id=?').get(phase)!.status, 'failed');
+ const latest = f.db.prepare('SELECT status FROM attempts WHERE phase_task_id=? ORDER BY number DESC LIMIT 1').get(phase) as { status: string };
+ assert.equal(latest.status, 'failed');
+ assert.ok(f.db.prepare("SELECT 1 FROM messages WHERE run_id=? AND author_type='user'").get(f.runId));
+ const conversation = await f.fx.app.inject({method:'GET',url:`/api/v1/runs/${f.runId}/conversation`,headers:f.headers});
+ assert.equal(conversation.statusCode, 200, conversation.body);
+ const failure = conversation.json().data.runs[0].events.findLast((event: {type:string}) => event.type === 'run.failed');
+ assert.equal(failure.payload.error, 'RUNNER_SPAWN_FAILED');
+ assert.match(failure.payload.message, /原任务和历史已保留/);
 });

@@ -33,7 +33,7 @@ export function deleteArchivedConversation(db: Db, userId: string, id: string): 
     tx.prepare('DELETE FROM memory_extractions WHERE conversation_id=?').run(id);
     // 只移除已删除任务的来源回执；项目记忆文件及其他任务的交接保持。
     tx.prepare(`DELETE FROM memory_handoffs WHERE run_id IN (${run})`).run(id);
-    for (const table of ['reports','change_records','tool_invocations','publications','artifacts','arguments','evidence','run_events','usage_entries','model_requests','compaction_operations'])
+    for (const table of ['reports','change_records','tool_invocations','publications','artifacts','arguments','evidence','run_events','usage_entries','model_requests','compaction_operations','run_todos'])
       tx.prepare(`DELETE FROM ${table} WHERE run_id IN (${run})`).run(id);
     for(const table of ['research_records','research_phases','research_views','research_participants','research_runs'])tx.prepare(`DELETE FROM ${table} WHERE run_id IN (${run})`).run(id);
     tx.prepare('DELETE FROM messages WHERE conversation_id=?').run(id);

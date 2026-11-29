@@ -5,7 +5,7 @@ import{ref}from'vue';
 import type{ResearchHandoffPrefill}from'./ResearchPanel.vue';
 const props=defineProps<{prefill:ResearchHandoffPrefill;sourceRunId:string}>(),emit=defineEmits<{(e:'close'):void;(e:'confirm',payload:{objectiveText:string;sourceRunId:string;items:string[]}):void}>();
 const goal=ref(props.prefill.goal),basis=ref(props.prefill.basis),scope=ref(props.prefill.scope);
-const items=ref<string[]>(props.prefill.items.length?props.prefill.items:['']);
+const items=ref<string[]>(props.prefill.items.length?[...props.prefill.items]:['']);
 function addItem(){if(items.value.length<20)items.value=[...items.value,''];}
 function removeItem(index:number){items.value=items.value.length>1?items.value.filter((_,i)=>i!==index):[''];}
 function confirm(){

@@ -2,22 +2,23 @@
 import UiSelect from './UiSelect.vue';
 import ModeIcon from './ModeIcon.vue';
 import UiIcon from './UiIcon.vue';
+import ResearchSubjectImport from './ResearchSubjectImport.vue';
 import {computed,onMounted,ref,watch} from 'vue';
 import type {ModelConfigView} from '../../contracts/models';
 import { toast } from '../ui/toast';
 import { v1 } from '../api';
-import {DECISION_CANDIDATES_MAX,DECISION_CANDIDATES_MIN,normalizeDecision,type ResearchDecisionDraft} from '../view-model/research';
+import {DECISION_CANDIDATES_MAX,DECISION_CANDIDATES_MIN,JURY_CRITERIA_MAX,JURY_CRITERIA_TEMPLATES,appendCriteriaTemplate,normalizeDecision,type ResearchCriterionDraft,type ResearchDecisionDraft} from '../view-model/research';
+import {t} from '../ui/i18n/index';
 export interface ResearchSubjectDraft { title:string;content:string }
-export interface ResearchCriterionDraft { text:string;mustHave:boolean }
-const props=defineProps<{mode:'debate'|'jury';configs:ModelConfigView[];models:Record<string,string>;binding:string;rounds:number;sourceText:string;decision:ResearchDecisionDraft|null;subject:ResearchSubjectDraft|null;criteria:ResearchCriterionDraft[];mcpToolIds:string[];projectId?:string;objective?:string}>();
-const emit=defineEmits<{(e:'update:models',value:Record<string,string>):void;(e:'update:rounds',value:number):void;(e:'update:sourceText',value:string):void;(e:'update:decision',value:ResearchDecisionDraft|null):void;(e:'update:subject',value:ResearchSubjectDraft|null):void;(e:'update:criteria',value:ResearchCriterionDraft[]):void;(e:'update:mcpToolIds',value:string[]):void}>();
-const labels:Record<string,string>={pro:'正方',con:'反方',host:'主持',juror1:'陪审员一',juror2:'陪审员二',juror3:'陪审员三',aggregate:'汇总复核'};
+const props=defineProps<{mode:'debate'|'jury';configs:ModelConfigView[];models:Record<string,string>;binding:string;rounds:number;sourceText:string;decision:ResearchDecisionDraft|null;subject:ResearchSubjectDraft|null;criteria:ResearchCriterionDraft[];mcpToolIds:string[];projectId?:string;grantId?:string;objective?:string;reviewObjective?:string|null;revealToken?:number}>();
+const emit=defineEmits<{(e:'update:models',value:Record<string,string>):void;(e:'update:rounds',value:number):void;(e:'update:sourceText',value:string):void;(e:'update:decision',value:ResearchDecisionDraft|null):void;(e:'update:subject',value:ResearchSubjectDraft|null):void;(e:'update:criteria',value:ResearchCriterionDraft[]):void;(e:'update:mcpToolIds',value:string[]):void;(e:'restore-objective'):void;(e:'cancel-review'):void}>();
+const roleLabel=(role:string)=>t(`research.role.${role}`);
 const actors=computed(()=>props.mode==='debate'?['pro','con','host']:['juror1','juror2','juror3','aggregate']);
 const options=computed(()=>props.configs.filter(c=>c.enabled).flatMap(c=>c.models.filter(m=>m.enabled).map(m=>({value:`${c.id}:${m.modelId}`,label:`${c.name} · ${m.displayName}`}))));
 function change(actor:string,value:string){emit('update:models',{...props.models,[actor]:value});}
 // —— v2差异化表单：辩论「需要做决定」（候选2—6，含维持现状快捷项）；评审「被评对象+标准」（标准1—12，必达标记）——
 // 与后端 freezeProtocolConfig 的边界一致；ID由服务端创建时冻结分配，前端只收集文本与必达标记。
-const CRITERIA_MAX=12;
+const templateLabels={proposal:'技术 / 产品方案',research:'研报 / 基本面结论',delivery:'交付物 / 改动验收'};
 const decisionOn=computed(()=>props.mode==='debate'&&props.decision!==null);
 function toggleDecision(on:boolean){
   emit('update:decision',on?{proposition:'',candidates:[{text:''},{text:'维持现状'}]}:null);
@@ -69,11 +70,19 @@ const candidateReady=computed(()=>decisionNormalized.value.ready);
 function patchSubject(patch:Partial<ResearchSubjectDraft>){
   emit('update:subject',{title:props.subject?.title??'',content:props.subject?.content??'',...patch});
 }
+function importSubject(subject:ResearchSubjectDraft){
+  patchSubject({title:props.subject?.title.trim()?props.subject.title:subject.title,content:subject.content});
+}
+function applyTemplate(template:ReadonlyArray<ResearchCriterionDraft>){
+  const result=appendCriteriaTemplate(props.criteria,template);
+  if(result.overflow)toast(`剩余 ${result.remaining} 条额度，评审标准最多 ${JURY_CRITERIA_MAX} 条`,{variant:'warning'});
+  emit('update:criteria',result.criteria);
+}
 function patchCriterion(index:number,patch:Partial<ResearchCriterionDraft>){
   emit('update:criteria',props.criteria.map((c,i)=>i===index?{...c,...patch}:c));
 }
 function addCriterion(){
-  if(props.criteria.length>=CRITERIA_MAX){toast(`评审标准最多${CRITERIA_MAX}项`,{variant:'warning'});return;}
+  if(props.criteria.length>=JURY_CRITERIA_MAX){toast(`评审标准最多${JURY_CRITERIA_MAX}项`,{variant:'warning'});return;}
   emit('update:criteria',[...props.criteria,{text:'',mustHave:false}]);
 }
 function removeCriterion(index:number){
@@ -86,12 +95,16 @@ const subjectReady=computed(()=>!!props.subject&&props.subject.title.trim().leng
 const OPEN_KEY='prism-research-setup-open';
 const open=ref((()=>{try{return localStorage.getItem(OPEN_KEY)!=='0';}catch{return true;}})());
 watch(open,v=>{try{localStorage.setItem(OPEN_KEY,v?'1':'0');}catch{}});
+// 复核或提交校验失败时强制展开，避免折叠状态下看不到评审标准。
+watch(()=>props.revealToken,(value,previous)=>{if(value&&value!==previous)open.value=true;});
+onMounted(()=>{if(props.reviewObjective)open.value=true;});
+const objectiveChanged=computed(()=>!!props.reviewObjective&&(props.objective??'').trim()!==props.reviewObjective.trim());
 const summary=computed(()=>{
   const overridden=actors.value.filter(a=>props.models[a]).length;
   const bits=[overridden?`角色模型自定义 ${overridden} 项`:'角色跟随任务模型'];
   if(props.mode==='debate'){bits.push(`${props.rounds}轮交锋`);if(decisionOn.value)bits.push(candidateReady.value?'需做决定 · 候选已填':'需做决定 · 候选未填');}
   if(props.mode==='jury'){if(subjectReady.value)bits.push('已填被评对象');if(criteriaReady.value)bits.push(`评审标准 ${props.criteria.filter(c=>c.text.trim()).length} 项`);}
-  if(props.sourceText.trim())bits.push('已附共同资料');
+  if(props.sourceText.trim())bits.push(props.mode==='jury'?'已附参考依据资料':'已附共同资料');
   if(props.mcpToolIds.length)bits.push(`MCP 工具 ${props.mcpToolIds.length} 个`);
   return bits.join(' · ');
 });
@@ -105,15 +118,57 @@ const summary=computed(()=>{
     <span v-if="!open" class="setup-summary">{{summary}}</span>
     <UiIcon name="chevron-down" :size="14" class="setup-chevron" :class="{open}" />
   </button>
+  <div v-if="mode==='jury'&&reviewObjective" class="review-banner" :data-state="objectiveChanged?'changed':'ok'" data-testid="review-banner">
+    <span class="review-banner-text">正在复核：{{reviewObjective.slice(0,80)}}{{reviewObjective.length>80?'…':''}}</span>
+    <span class="review-banner-note">{{objectiveChanged?'议题已改动，复核须与原研究议题一致':'议题须与原研究保持一致'}}</span>
+    <button v-if="objectiveChanged" type="button" class="text-btn" @click="emit('restore-objective')">恢复原议题</button>
+    <button type="button" class="text-btn" @click="emit('cancel-review')">取消复核</button>
+  </div>
   <Transition name="setup-expand" @before-enter="el=>el.removeAttribute('inert')" @before-leave="el=>el.setAttribute('inert','')">
   <div v-if="open" class="setup-body-wrap">
   <div class="setup-body-clip">
   <div class="setup-body">
     <p class="setup-note">各参与者使用独立上下文。未单独指定时跟随下方所选模型；同模型的独立运行仍可能存在共同偏差。</p>
+    <!-- v2评审：被评对象快照+评审标准（1—12项，必达标记）；独立初判不受辩论结论锚定 -->
+    <div v-if="mode==='jury'" class="research-jury" data-testid="research-jury">
+      <p class="setup-note">被评对象是本次要核查的材料。下方参考依据用于逐项核验。</p>
+      <div class="jury-subject">
+        <label class="decision-field">
+          <span>被评对象标题</span>
+          <input type="text" :value="subject?.title||''" maxlength="200" placeholder="如：方案A交付说明" @input="patchSubject({title:($event.target as HTMLInputElement).value})" />
+        </label>
+        <div class="decision-field">
+          <div class="source-head subject-source-head">
+            <label for="research-subject-content">被评对象材料（1—20000字符，发起时冻结）</label>
+            <ResearchSubjectImport v-if="projectId&&grantId" :key="projectId" :project-id="projectId" :grant-id="grantId" @import="importSubject" />
+          </div>
+          <textarea id="research-subject-content" :value="subject?.content||''" maxlength="20000" placeholder="粘贴待评审的方案、稿件或结论原文。" @input="patchSubject({content:($event.target as HTMLTextAreaElement).value})" />
+        </div>
+      </div>
+      <div class="jury-criteria">
+        <span class="decision-label">评审标准（1—{{JURY_CRITERIA_MAX}}项；全部必达标准判「满足」才可投通过）</span>
+        <div class="candidate-actions" role="group" aria-label="评审标准模板">
+          <button v-for="template in JURY_CRITERIA_TEMPLATES" :key="template.id" type="button" class="text-btn" @click="applyTemplate(template.criteria)">{{templateLabels[template.id]}}</button>
+        </div>
+        <p v-if="reviewObjective" class="setup-note">已根据原研究报告预填评审标准草稿，可按需删改。</p>
+        <div v-for="(criterion,index) in criteria" :key="index" class="criterion-row">
+          <label class="criterion-must">
+            <input type="checkbox" :checked="criterion.mustHave" @change="patchCriterion(index,{mustHave:($event.target as HTMLInputElement).checked})" />
+            <span>必达</span>
+          </label>
+          <input type="text" :value="criterion.text" maxlength="2000" :aria-label="`评审标准${index+1}`" placeholder="如：成本下降10%有可核查依据" @input="patchCriterion(index,{text:($event.target as HTMLInputElement).value})" />
+          <button v-if="criteria.length>1" type="button" class="row-remove" :aria-label="`移除评审标准${index+1}`" @click="removeCriterion(index)">×</button>
+        </div>
+        <div class="candidate-actions">
+          <button type="button" class="text-btn" @click="addCriterion()">+ 添加标准</button>
+        </div>
+        <p class="setup-note">评审员逐项独立判断是否满足标准并给出理由。汇总复核整理分歧，程序计算票数。</p>
+      </div>
+    </div>
     <div class="research-models">
       <label v-for="actor in actors" :key="actor">
-        <span>{{labels[actor]}}</span>
-        <UiSelect :label="`${labels[actor]}模型`" :model-value="models[actor]||''" @change="change(actor,$event)" :options="[{value:'',label:'跟随任务模型'},...options]" />
+        <span>{{roleLabel(actor)}}</span>
+        <UiSelect :label="`${roleLabel(actor)}模型`" :model-value="models[actor]||''" @change="change(actor,$event)" :options="[{value:'',label:'跟随任务模型'},...options]" />
       </label>
       <label v-if="mode==='debate'">
         <span>交锋轮次</span>
@@ -143,36 +198,9 @@ const summary=computed(()=>{
             <button v-if="!decision.candidates.some(c=>c.text.trim()==='维持现状')" type="button" class="text-btn" @click="quickAddStatusQuo()">+ 维持现状</button>
           </div>
           <p class="setup-note">发起后冻结；主持将交付「采用/试验/暂缓」之一。</p>
+          <p v-if="decisionNormalized.candidates.length>=3" class="setup-note">3 项及以上候选时，正方负责论证最有力的提案，反方负责对所有候选做压力测试。</p>
         </div>
       </template>
-    </div>
-    <!-- v2评审：被评对象快照+评审标准（1—12项，必达标记）；独立初判不受辩论结论锚定 -->
-    <div v-if="mode==='jury'" class="research-jury" data-testid="research-jury">
-      <div class="jury-subject">
-        <label class="decision-field">
-          <span>被评对象标题</span>
-          <input type="text" :value="subject?.title||''" maxlength="200" placeholder="如：方案A交付说明" @input="patchSubject({title:($event.target as HTMLInputElement).value})" />
-        </label>
-        <label class="decision-field">
-          <span>被评对象材料（1—20000字符，发起时冻结）</span>
-          <textarea aria-label="被评对象材料" :value="subject?.content||''" maxlength="20000" placeholder="粘贴待评审的方案/交付材料原文；评审将以此为准独立核查。" @input="patchSubject({content:($event.target as HTMLTextAreaElement).value})" />
-        </label>
-      </div>
-      <div class="jury-criteria">
-        <span class="decision-label">评审标准（1—{{CRITERIA_MAX}}项；勾选「必达」后，全部必达标准判「满足」才可投通过）</span>
-        <div v-for="(criterion,index) in criteria" :key="index" class="criterion-row">
-          <label class="criterion-must">
-            <input type="checkbox" :checked="criterion.mustHave" @change="patchCriterion(index,{mustHave:($event.target as HTMLInputElement).checked})" />
-            <span>必达</span>
-          </label>
-          <input type="text" :value="criterion.text" maxlength="2000" :aria-label="`评审标准${index+1}`" placeholder="如：成本下降10%有可核查依据" @input="patchCriterion(index,{text:($event.target as HTMLInputElement).value})" />
-          <button v-if="criteria.length>1" type="button" class="row-remove" :aria-label="`移除评审标准${index+1}`" @click="removeCriterion(index)">×</button>
-        </div>
-        <div class="candidate-actions">
-          <button type="button" class="text-btn" @click="addCriterion()">+ 添加标准</button>
-        </div>
-        <p class="setup-note">陪审员对每项标准独立给出「满足/未满足/证据不足」及理由；汇总只组织理由，票数由程序计算。</p>
-      </div>
     </div>
     <!-- 能力扩展：MCP 只读工具（发起时勾选冻结）。设置关闭或无候选时不渲染 -->
     <div v-if="mcpCandidates.length" class="research-capabilities">
@@ -188,11 +216,11 @@ const summary=computed(()=>{
     </div>
     <div class="research-source">
       <div class="source-head">
-        <span>共同资料（可选，最多20000字符/份）</span>
+        <span>{{mode==='jury'?'参考依据资料':'共同资料'}}（可选，最多20000字符/份）</span>
       </div>
       <!-- 研究复用普通Agent能力：项目文件由参与者以只读工具直接查看（list_dir/grep_files/read_file），
            显式图片附件经输入框附件入口上传（服务端创建时冻结并按角色核验视觉）；这里只收纯文本资料 -->
-      <textarea aria-label="共同资料" :value="sourceText" maxlength="20000" placeholder="直接粘贴研究资料原文；来源与结论请分开描述。项目文件可由参与者直接读取，重点图片材料请用输入框附件上传。" @input="emit('update:sourceText',($event.target as HTMLTextAreaElement).value)" />
+      <textarea :aria-label="mode==='jury'?'参考依据资料':'共同资料'" :value="sourceText" maxlength="20000" :placeholder="mode==='jury'?'粘贴用于核查被评对象的参考资料、数据或规范原文。':'直接粘贴研究资料原文；来源与结论请分开描述。项目文件可由参与者直接读取，重点图片材料请用输入框附件上传。'" @input="emit('update:sourceText',($event.target as HTMLTextAreaElement).value)" />
     </div>
     <p class="setup-note">网页读取可直接使用；关键词搜索需在设置中配置搜索服务。没有引证的结果会标明证据不足。</p>
   </div>
@@ -217,6 +245,10 @@ const summary=computed(()=>{
 .setup-expand-enter-from,.setup-expand-leave-to{grid-template-rows:0fr;opacity:0}
 .setup-body{display:flex;flex-direction:column;gap:12px;padding:0 14px 14px}
 .setup-note{color:var(--fg-subtlest);font-size:var(--text-ui-sm);line-height:1.7}
+.review-banner{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:6px 14px 8px;border-top:.5px solid var(--border);font-size:var(--text-ui-sm);color:var(--fg-subtle)}
+.review-banner-text{color:var(--fg);overflow-wrap:anywhere}
+.review-banner-note{color:var(--fg-subtlest)}
+.review-banner[data-state="changed"] .review-banner-note{color:var(--warning)}
 .research-models{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
 .research-models label{display:flex;flex-direction:column;gap:5px;min-width:0}
 .research-models label>span{font-size:var(--text-ui-sm);color:var(--fg-subtle)}
@@ -252,6 +284,8 @@ const summary=computed(()=>{
 .cap-tool-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .source-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .source-head>span{font-size:var(--text-ui-sm);color:var(--fg-subtle)}
+.subject-source-head{display:grid;grid-template-columns:minmax(0,1fr) auto}
+.subject-source-head>label{font-size:var(--text-ui-sm);color:var(--fg-subtle)}
 .research-source textarea{width:100%;min-width:0;min-height:64px;resize:vertical;border:1px solid var(--border);border-radius:var(--radius-s);background:var(--bg-input);color:var(--fg);padding:8px 10px;font-size:var(--text-ui-base);line-height:1.5}
 .research-source textarea::placeholder{color:var(--fg-subtlest)}
 .research-source textarea:focus{outline:none;border-color:var(--border-hover)}

@@ -113,9 +113,18 @@ function buildRequestGuard({ onLog = () => {}, resourceTypeFilter = null } = {})
             if (denyLogCount < 50) { denyLogCount++; onLog(`[browser-guard] 拦截 ${details.resourceType} ${details.url.slice(0, 120)}（${protocol.reason}）`); }
             return callback({ cancel: true });
         }
-        let host;
-        try { host = new URL(details.url).hostname.replace(/^\[|\]$/g, ''); }
+        let parsed;
+        try { parsed = new URL(details.url); }
         catch { return callback({ cancel: true }); }
+        if (parsed.protocol === 'data:' || parsed.protocol === 'about:') return callback({ cancel: false });
+        if (parsed.protocol === 'blob:') {
+            if (parsed.pathname.startsWith('null/')) return callback({ cancel: false });
+            let inner;
+            try { inner = new URL(parsed.pathname); } catch { return callback({ cancel: true }); }
+            if (inner.protocol !== 'http:' && inner.protocol !== 'https:') return callback({ cancel: false });
+            parsed = inner;
+        }
+        const host = parsed.hostname.replace(/^\[|\]$/g, '');
         if (!host || host.endsWith('.localhost')) return callback({ cancel: true });
         hostVerdict(host).then(verdict => {
             if (verdict.cancel && denyLogCount < 50) { denyLogCount++; onLog(`[browser-guard] 拦截 ${details.resourceType} ${details.url.slice(0, 120)}（${verdict.reason}）`); }

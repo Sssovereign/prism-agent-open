@@ -36,6 +36,13 @@ export interface ResearchCapabilitySnapshot {
   /** 运行时复用普通Agent能力：true=附带普通项目读取工具/已启用技能/项目规则/附加目录/显式附件；
    *  旧run与显式固定v1的run缺省=旧受限视图（重试与受控回归不漂移）。 */
   ordinaryTools?: boolean;
+  /** 研究阶段 read_file 读到的项目文本文件整份归档为本阶段 source（可结构化逐字引证）；
+   *  旧run缺省=读取结果只作分析输入（不漂移）。 */
+  fileSources?: boolean;
+  /** 最终汇总（主持/聚合）预留的整场额度比例（0—1）：前置阶段只能用其余部分；缺省=无预留。 */
+  summaryReserve?: number;
+  /** 新研究冻结多候选角色说明，旧研究重试沿用原任务卡。 */
+  candidateRoleBrief?: boolean;
 }
 /** 研究显式图片附件快照（创建时冻结进 runs.config_snapshot_json.researchAttachments；
  *  只存元数据，运行中经原附件文件读取字节转Pi图片输入，base64不落任何研究表）。 */
@@ -55,6 +62,12 @@ export interface ResearchCandidate { id: string; text: string }
 export interface ResearchDecisionConfig { required: boolean; proposition: string; candidates: ResearchCandidate[] }
 /** v2 独立评审被评对象快照。 */
 export interface ResearchSubject { title: string; content: string }
+export const RESEARCH_TEXT_MAX = 20_000;
+export function effectiveJuryObjective(objective: string, subject: Pick<ResearchSubject, 'title'> | null | undefined): string {
+  const topic = objective.trim();
+  const title = typeof subject?.title === 'string' ? subject.title.trim() : '';
+  return topic || (title ? `评审：${title}`.slice(0, RESEARCH_TEXT_MAX) : '');
+}
 export interface ResearchCriterionInput { id?: string; text: string; mustHave: boolean }
 export interface ResearchCriterion { id: string; text: string; mustHave: boolean }
 export interface ResearchDisposition {

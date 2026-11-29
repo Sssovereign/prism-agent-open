@@ -820,6 +820,13 @@ test('research v2普通工具真实链路：参与者经门禁读取项目文件
  const row=h.db.db.prepare("SELECT state,phase_task_id FROM tool_invocations WHERE run_id=? AND tool_name='read_file'").get(run.runId) as {state:string;phase_task_id:string|null};
  assert.equal(row.state,'succeeded');assert.ok(row.phase_task_id);
  assert.ok(state.requests.some(r=>r.includes('项目笔记：方案A样本只有两组')));
+ // 2026-11-24：读到的项目文本文件整份归档为本阶段source，结果回传sourceId供逐字引证
+ assert.equal((snap.researchCapabilities as {fileSources?:boolean}|undefined)?.fileSources,true);
+ const fileSource=h.db.db.prepare("SELECT content,published FROM research_records WHERE run_id=? AND kind='source' AND title=? ORDER BY rowid LIMIT 1").get(run.runId,'项目文件 · notes.md') as {content:string;published:number}|undefined;
+ assert.ok(fileSource,'read_file读到的文件应归档为研究资料');
+ assert.equal(fileSource!.content,'项目笔记：方案A样本只有两组。\n');
+ assert.equal(fileSource!.published,1,'阶段发布后归档资料随之公开');
+ assert.ok(state.requests.some(r=>r.includes('全文已保存为研究资料')),'read_file结果应带归档说明与sourceId');
  // 普通工具与研究工具同一研究预算池（checkBudget对tool_invocations计数）
  const used=(h.db.db.prepare("SELECT COUNT(*) n FROM tool_invocations WHERE run_id=? AND state='succeeded'").get(run.runId) as {n:number}).n;
  const limit=(h.db.db.prepare('SELECT tool_request_limit FROM research_runs WHERE run_id=?').get(run.runId) as {tool_request_limit:number}).tool_request_limit;

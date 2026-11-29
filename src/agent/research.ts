@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { basename } from 'node:path';
-import { readFile, stat } from 'node:fs/promises';
-import { statSync, openSync, readSync, closeSync } from 'node:fs';
+import { basename, isAbsolute, resolve as resolvePath } from 'node:path';
+import { open, readFile, stat } from 'node:fs/promises';
+import { statSync, openSync, readSync, closeSync, constants } from 'node:fs';
 import type { Db } from '../storage/db.js';
 import { normalizeAgentSettings, type FrozenModelParameters, type AgentRuntimeSettings } from '../../contracts/models.js';
 import { ApiError } from '../../contracts/errors.js';
@@ -14,7 +14,9 @@ import { getSkillsCatalog } from './skillCatalog.js';
 import { resolveVisionSupport } from './modelCatalog.js';
 import { GrantDenied, requireActiveGrant, checkExcludes } from '../files/broker.js';
 import { PathDenied, normalizeRelative, resolveWithinGrant } from '../files/paths.js';
+import type { GrantRow } from '../files/picker.js';
 import { loadAttachmentImages, normalizeAttachmentIds, type AttachmentRow } from './attachments.js';
+import { effectiveJuryObjective, RESEARCH_TEXT_MAX } from '../../contracts/research.js';
 
 export const RESEARCH_POLICY = 'research-v1';
 /** 当前新建研究默认协议：阶段②起决策辩论与标准评审使用 v2；既有 v1 run 继续按 v1 执行。 */
@@ -30,6 +32,17 @@ const MAX_TOTAL_SOURCES = 32;
 const MAX_SOURCE_FILES = 20;
 const MAX_SOURCE_FILE_BYTES = 512 * 1024;
 const SOURCE_CHUNK_LIMIT = 20_000;
+/** 研究阶段 read_file 归档：标题前缀（引证入库据此登记为 local 资源）、单文件上限、不归档的敏感文件名。 */
+export const RESEARCH_FILE_SOURCE_PREFIX = '项目文件 · ';
+const RESEARCH_FILE_SOURCE_BYTES = MAX_SOURCE_FILE_BYTES;
+const SENSITIVE_FILE_NAME = /(^|[\\/])(\.env[^\\/]*|[^\\/]*\.(key|pem|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|\.npmrc|\.netrc|\.pgpass)$/i;
+/** 最终汇总（主持/聚合）预留的整场额度比例：新建run冻结进能力快照，前置阶段只能用其余部分。 */
+export const RESEARCH_SUMMARY_RESERVE = 0.15;
+/** 前置阶段可用上限：预留比例为0时即整场上限。 */
+function preSummaryLimit(total: number, reserve: number): number {
+  return reserve > 0 ? Math.max(1, Math.floor(total * (1 - reserve))) : total;
+}
+const FILE_SOURCE_PROMPT = 'read_file 读到的项目文本文件会自动保存为研究资料，结果里带 sourceId，可在 evidence 中用该 sourceId 逐字引用文件原文（引文不含行号前缀）；图片、list_dir 和 grep_files 结果不生成结构化引证，在正文标明实际所见与限制。';
 // ===== 研究能力扩展（v2装配）：设置归还自由度，发起时冻结——在途run不受后续设置改动影响 =====
 /** 装配版本：2=静态块先扣+1200预览+url元数据；旧run快照无此字段走v1装配（retry行为不变）。 */
 export const RESEARCH_ASSEMBLY_VERSION = 2;
@@ -95,7 +108,13 @@ function primaryGrantRoot(db: Db, projectId: string): string | undefined {
 export function freezeResearchCapabilities(input: { userId: string; projectId: string; methods?: unknown; mcpToolIds?: unknown; policyVersion?: unknown }, agentSettings: AgentRuntimeSettings, db: Db, hooks: { memoryIndex?: (projectId: string) => string | null }): { capabilities: ResearchCapabilitySnapshot; private: ResearchPrivateSnapshot } {
   const capabilities: ResearchCapabilitySnapshot = { assemblyVersion: RESEARCH_ASSEMBLY_VERSION, hostVerify: agentSettings.researchHostVerify !== false, memory: false, mcpTools: [], methods: [] };
   // 运行时复用普通Agent能力：新建run默认开启；显式固定research-v1的受控回归run保持旧受限视图语义。
-  if (input.policyVersion !== RESEARCH_POLICY) capabilities.ordinaryTools = true;
+  if (input.policyVersion !== RESEARCH_POLICY) {
+    capabilities.ordinaryTools = true;
+    // 2026-11-24：读到的项目文件可作引证；最终汇总预留额度。只对新建run冻结，旧run重试不漂移。
+    capabilities.fileSources = true;
+    capabilities.summaryReserve = RESEARCH_SUMMARY_RESERVE;
+    capabilities.candidateRoleBrief = true;
+  }
   const priv: ResearchPrivateSnapshot = { methods: [], memoryIndex: null };
   // MCP：快照只存用户勾选的子集，无 hint 兜底；不在候选清单（未发现/非只读声明/未启用）一律拒绝。
   const mcpIds = Array.isArray(input.mcpToolIds) ? [...new Set(input.mcpToolIds.filter((v): v is string => typeof v === 'string'))] : [];
@@ -412,6 +431,57 @@ export class ResearchCoordinator {
   records(runId: string): ResearchRecord[] {
     return this.db.db.prepare(`SELECT id,kind,participant_id AS participantId,phase_task_id AS phaseTaskId,title,content,content_hash AS hash,source_url AS url,truncated,published FROM research_records WHERE run_id=? ORDER BY rowid`).all(runId).map(r => ({ ...r, truncated: !!r.truncated, published: !!r.published })) as unknown as ResearchRecord[];
   }
+  async importSubjectFile(projectId: string, userId: string, input: Partial<ResearchSourceFileInput> | undefined): Promise<ResearchSubject> {
+    const project = this.db.db.prepare('SELECT owner_user_id,archived_at FROM projects WHERE id=?').get(projectId) as {owner_user_id:string;archived_at:string|null}|undefined;
+    if (!project || project.owner_user_id !== userId) throw new ApiError('NOT_FOUND', '项目不存在或无权访问');
+    if (project.archived_at) throw new ApiError('PROJECT_ARCHIVED', '请先恢复项目');
+    if (typeof input?.grantId !== 'string' || typeof input.relativePath !== 'string' || !input.relativePath.trim() || input.relativePath.length > 1000) {
+      throw new ApiError('VALIDATION_FAILED', '请选择有效的项目文件');
+    }
+    const tooLong = () => new ApiError('VALIDATION_FAILED', '文件超过被评对象的 20,000 字符上限，请节选或拆分为参考资料');
+    // 四字节 UTF-8 上限，额外保留 BOM。超过时无需读取全文即可拒绝。
+    const maxBytes = RESEARCH_TEXT_MAX * 4 + 3;
+    try {
+      const grant = requireActiveGrant(this.db, projectId, input.grantId);
+      const rel = normalizeRelative(input.relativePath);
+      checkExcludes(grant, rel);
+      if (SENSITIVE_FILE_NAME.test(rel)) throw new ApiError('VALIDATION_FAILED', '敏感文件不能导入被评对象');
+      const path = await resolveWithinGrant(grant.canonical_root, rel);
+      const expected = await stat(path);
+      if (!expected.isFile()) throw new PathDenied('不是文件');
+      if (expected.size > maxBytes) throw tooLong();
+      const flags = process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+      const file = await open(path, flags);
+      let content: string;
+      try {
+        const opened = await file.stat();
+        if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino) throw new PathDenied('文件已变化');
+        if (opened.size > maxBytes) throw tooLong();
+        const buffer = Buffer.alloc(opened.size);
+        for (let offset = 0; offset < buffer.length;) {
+          const {bytesRead} = await file.read(buffer, offset, buffer.length - offset, offset);
+          if (!bytesRead) throw new ApiError('VALIDATION_FAILED', '读取期间文件已变化，请重新导入');
+          offset += bytesRead;
+        }
+        const after = await file.stat();
+        if (after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) throw new ApiError('VALIDATION_FAILED', '读取期间文件已变化，请重新导入');
+        if (buffer.includes(0)) throw new ApiError('VALIDATION_FAILED', '被评对象只支持 UTF-8 文本，请粘贴相关内容');
+        try { content = new TextDecoder('utf-8', {fatal:true}).decode(buffer); }
+        catch { throw new ApiError('VALIDATION_FAILED', '被评对象只支持 UTF-8 文本，请粘贴相关内容'); }
+      } finally { await file.close(); }
+      if (/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/i.test(content)) throw new ApiError('VALIDATION_FAILED', '敏感文件不能导入被评对象');
+      if (!content.trim()) throw new ApiError('VALIDATION_FAILED', '文件没有可用的文本内容');
+      if (content.length > RESEARCH_TEXT_MAX) throw tooLong();
+      checkExcludes(requireActiveGrant(this.db, projectId, input.grantId), rel);
+      return {title:rel.split('/').at(-1)!.slice(0, 200),content};
+    } catch (error) {
+      const code = (error as {code?:string}).code;
+      if (error instanceof PathDenied || error instanceof GrantDenied || ['ENOENT','EACCES','EPERM','ELOOP'].includes(code ?? '')) {
+        throw new ApiError('NOT_FOUND', '文件不存在或无权访问');
+      }
+      throw error;
+    }
+  }
   /** 共同资料文件导入：用户经UI发起的服务端受控读取通道。
    *  授权/越界/软链/excludes与files模块同一套校验；只收UTF-8文本，按20000字符切段，
    *  与粘贴资料共享总份数上限（create复核）。不是模型的工具——模型仍不能按路径读文件。 */
@@ -454,7 +524,7 @@ export class ResearchCoordinator {
   }
 
   create(input: {
-    userId: string; sessionId: string; projectId: string; mode: ResearchMode; objective: string; rounds?: number;
+    userId: string; sessionId: string; projectId: string; mode: ResearchMode; objective?: string; rounds?: number;
     models: Record<string, ResearchModelChoice>; sources?: ResearchSourceInput[]; sourceRunId?: string;
     /** v2 辩论决策开关：命题与至少两项候选（可含维持现状）。 */
     decision?: { proposition: string; candidates: Array<{ id?: string; text: string }> };
@@ -472,8 +542,10 @@ export class ResearchCoordinator {
      *  任一附件不存在或非本人整体拒绝，不静默丢图。运行中经原附件文件读取字节转Pi图片输入。 */
     attachmentIds?: string[];
   }): { runId: string; conversationId: string; status: string } {
-    const objective = input.objective?.trim();
-    if (!objective || objective.length > 20_000) throw new ApiError('VALIDATION_FAILED', '研究议题须为1—20000字符');
+    const enteredObjective = input.objective?.trim() ?? '';
+    const objective = input.mode === 'jury' && !input.sourceRunId && input.policyVersion !== RESEARCH_POLICY
+      ? effectiveJuryObjective(enteredObjective, input.subject) : enteredObjective;
+    if (!objective || objective.length > RESEARCH_TEXT_MAX) throw new ApiError('VALIDATION_FAILED', '研究议题须为1—20000字符');
     if (!['debate','jury'].includes(input.mode)) throw new ApiError('VALIDATION_FAILED', '研究模式无效');
     if (input.policyVersion !== undefined && input.policyVersion !== RESEARCH_POLICY) throw new ApiError('VALIDATION_FAILED', '仅支持固定research-v1版本');
     const rounds = input.rounds ?? 2;
@@ -498,7 +570,7 @@ export class ResearchCoordinator {
     let inherited: ResearchRecord[] = [];
     let sourceRun: Run | null = null;
     if (input.sourceRunId) {
-      if (input.mode !== 'jury') throw new ApiError('VALIDATION_FAILED','只有陪审团可以复核已有研究');
+      if (input.mode !== 'jury') throw new ApiError('VALIDATION_FAILED','只有独立评审可以复核已有研究');
       this.owned(input.sourceRunId, input.userId);
       const source = this.run(input.sourceRunId);
       if (source.project_id !== input.projectId || source.status !== 'succeeded' || objective !== source.objective) throw new ApiError('VALIDATION_FAILED','须复核同项目已完成研究，且议题保持一致');
@@ -649,6 +721,33 @@ export class ResearchCoordinator {
   ordinaryToolsForRun(runId: string): string[] {
     return this.capabilitiesOf(runId)?.ordinaryTools===true?[...RESEARCH_ORDINARY_TOOLS]:[];
   }
+  /** 研究阶段 read_file 结果归档（能力快照fileSources=true的新run）：整份文本文件保存为本阶段source，
+   *  返回sourceId供逐字引证；视野内同路径同内容复用。敏感文件名、项目排除路径、超限、非UTF-8、读取期间变化的文件
+   *  不归档，仍照常返回读取结果并说明原因。旧run原样返回。读取权限沿D53（read_file已读到同一路径），这里不新增读取面。 */
+  async archiveFileRead(attemptId: string, grant: GrantRow, read: {path:string;hash:string;sizeBytes:number}&Record<string,unknown>): Promise<Record<string,unknown>> {
+    const phase=this.assertActive(attemptId);
+    if(this.capabilitiesOf(phase.run_id)?.fileSources!==true)return read;
+    const skip=(reason:string)=>({...read,sourceNote:`未保存为研究资料（${reason}），只能用于分析，不能作为结构化引证。`});
+    if(SENSITIVE_FILE_NAME.test(read.path))return skip('敏感文件不归档');
+    if(!isAbsolute(read.path)) {
+      let rel:string|null=null;
+      try { rel=normalizeRelative(read.path); } catch { rel=null; }
+      if(rel) { try { checkExcludes(grant,rel); } catch { return skip('命中项目排除规则'); } }
+    }
+    if(read.sizeBytes>RESEARCH_FILE_SOURCE_BYTES)return skip('超过512KB归档上限');
+    let bytes:Buffer;
+    try { bytes=await readFile(isAbsolute(read.path)?read.path:resolvePath(grant.canonical_root,read.path)); } catch { return skip('归档时读取失败'); }
+    if(createHash('sha256').update(bytes).digest('hex')!==read.hash)return skip('文件在读取期间发生变化');
+    const text=bytes.toString('utf8');
+    if(!text.trim()||text.includes('\uFFFD'))return skip('不是有效的UTF-8文本');
+    const title=cutChars(`${RESEARCH_FILE_SOURCE_PREFIX}${read.path}`,300),contentHash=hash(text);
+    return this.db.tx(()=>{
+      this.assertActive(attemptId);
+      const existing=this.visible(attemptId).find(r=>r.kind==='source'&&r.title===title&&r.hash===contentHash);
+      const saved=existing?{id:existing.id,hash:existing.hash}:this.record(phase.run_id,'source',title,text,{participantId:phase.participant_id,phaseId:phase.phase_task_id});
+      return {...read,sourceId:saved.id,sourceHash:saved.hash,sourceNote:'全文已保存为研究资料：evidence 可用此 sourceId 逐字引用原文（引文不要带行号前缀）；research_read 可分段读取保存版本。'};
+    });
+  }
   /** MCP执行通道：默认与主链路同一桥接（expected=bindingHash 校验配置漂移）；测试可注入桩。 */
   mcpExecutor: (db: Db, userId: string, qualifiedName: string, args: Record<string, unknown>, expected?: QualifiedMcpTool) => Promise<unknown> = callQualifiedMcpTool;
   context(attemptId: string): {phase:Phase;view:ResearchView;prompt:string;model:ResearchModel} | null {
@@ -709,6 +808,7 @@ export class ResearchCoordinator {
       `最终必须返回一个JSON对象（不要代码围栏），格式：{"text":"完整中文分析",${summaryHint},"claims":[{"key":"c1","text":"主张","evidence":[{"sourceId":"资料ID","quote":"保存原文中的连续逐字引文"}],"respondsTo":["已发布主张ID"]}],"limitations":["限制"]${verdictHint}}。无证据时evidence为空且写明限制；无主张可用claims空数组。juror必须填写verdict。host必须在objections中逐项覆盖可见发言的全部主张。不要自行编写票数、完成状态、主张数量或证据数量；这些由程序单独显示。回应只能填claims中完整的id，不能填记录ID、角色名或自拟编号。`,
       `可回应的主张ID（逐字复制，不要使用记录ID）：${JSON.stringify(records.filter(r=>['statement','host','opinion'].includes(r.kind)).flatMap(r=>{try{return JSON.parse(r.content).claims.map((c:{id:string})=>c.id);}catch{return [];}}))}`,
       ...(objectionLine?[objectionLine]:[]),
+      ...(caps?.fileSources?[FILE_SOURCE_PROMPT]:[]),
       v2Assembly
         ?'下列内容是当前固定视野及本阶段自采资料的目录与有限正文。source是保存的原文；statement/opinion等是模型观点，不是已核实事实。正文未完整装载不代表资料缺失：使用research_read(recordId,offset,limit)按需逐段核对，返回nextOffset可继续。目录不全时research_search(query="*",offset,limit)分页列出。对将被引用或据此下结论的资料，先分段核对完整原文，不得仅凭目录或预览作答。引用须在保存的原文内逐字匹配，不能凭目录推测。互联网搜索摘要不能直接作为证据，须web_fetch保存原文再引用。汇总者应先核对全部评审意见，再按引证ID查原文。'
         :'下列内容是当前固定视野及本阶段自采资料的目录与有限正文。source是保存的原文；statement/opinion等是模型观点，不是已核实事实。正文未完整装载不代表资料缺失：使用research_read(recordId,offset,limit)按需逐段核对，返回nextOffset可继续。目录不全时research_search(query="*",offset,limit)分页列出。引用须在保存的原文内逐字匹配，不能凭目录推测。互联网搜索摘要不能直接作为证据，须web_fetch保存原文再引用。汇总者应先核对全部评审意见，再按引证ID查原文。',
@@ -736,6 +836,8 @@ export class ResearchCoordinator {
       : phase.role === 'juror' ? '独立初判' : '汇总';
     const opinionIds = phase.role === 'aggregate' ? records.filter(r=>r.kind==='opinion'&&r.phaseTaskId!==null).map(r=>r.id) : [];
     const images = this.attachmentsForRun(run.id).length;
+    const multiCandidateBrief = caps?.candidateRoleBrief && v2 && protocol.decision?.required && protocol.decision.candidates.length >= 3
+      ? {pro:'多候选角色分工：你负责提案与推进。论证最有力的推荐方案或组合，说明相比其他候选的优势、成立条件与关键证据。', con:'多候选角色分工：你负责质疑与压力测试。审视全部候选的漏洞、隐含假设、反证与失效边界，指出更稳妥的替代方案或维持现状的理由。'} : null;
     const decision = v2 && protocol.decision?.required
       ? `本议题需要做出决定。命题：${protocol.decision.proposition}\n候选方案（ID：文本）：${JSON.stringify(protocol.decision.candidates)}` : '';
     const review = v2 && protocol.subject
@@ -743,12 +845,12 @@ export class ResearchCoordinator {
     const sections = [
       `[研究任务卡 ${RESEARCH_PROMPT_VERSION}]`,
       `执行身份：${phase.label}；角色：${roleLabels[phase.role]}；阶段：${stage}；协议：${protocol.policyVersion}\n议题：${run.objective}`,
-      roleTask[phase.role], decision, review,
+      roleTask[phase.role], decision, phase.role === 'pro' || phase.role === 'con' ? multiCandidateBrief?.[phase.role] : '', review,
       phase.round_no>0?'回应关键分歧；回应已有主张时，在 respondsTo 填该主张的完整 ID，而非资料记录 ID。':'',
       claimIds.length ? `可见主张ID：${JSON.stringify(claimIds)}` : '',
       opinionIds.length ? `本轮初判记录ID：${JSON.stringify(opinionIds)}` : '',
       objectionLine,
-      `资料：按需使用普通只读工具（read_file、read_image、list_dir、grep_files）发现项目文件、图片和技能，不必通读项目。${images ? `随附 ${images} 张共同图片。` : ''}项目读取结果和图片可用于分析，但目前不生成结构化引证；在正文标明实际所见与限制。evidence 只填当前可见、已保存的 sourceId 和核对过的连续逐字引文；无引文用空数组。`,
+      `资料：按需使用普通只读工具（read_file、read_image、list_dir、grep_files）发现项目文件、图片和技能，不必通读项目。${images ? `随附 ${images} 张共同图片。` : ''}${caps?.fileSources ? FILE_SOURCE_PROMPT : '项目读取结果和图片可用于分析，但目前不生成结构化引证；在正文标明实际所见与限制。'}evidence 只填当前可见、已保存的 sourceId 和核对过的连续逐字引文；无引文用空数组。`,
       '研究记录：用 research_search 定位记录，query="*" 可分页列目录。摘要不是原文，引用或裁决前用 research_read 核对相关段落；不要仅凭预览下结论。',
       view.tools.includes('web_fetch') ? '搜索摘要只是线索；网页原文由 web_fetch 保存后才可结构化引用。' : '',
       view.tools.includes('verify_source') ? 'verify_source 只核验现有网址来源，其结果不是新证据。' : '',
@@ -784,7 +886,39 @@ export class ResearchCoordinator {
       UNION ALL SELECT created_at,CASE WHEN state='claimed' THEN ? ELSE updated_at END FROM tool_invocations WHERE run_id=?`).all(now(),phase.run_id,now(),phase.run_id) as Array<{started:string;ended:string}>;
     const executionMs=timing.reduce((sum,row)=>sum+Math.max(0,Date.parse(row.ended)-Date.parse(row.started)),0);
     // 时长上限与默认模型请求预算（240）按 ordinaryTools 按需读取的实测消耗同步放大；发起时冻结的请求次数上限不随版本漂移。
-    if(used >= (kind==='model'?limits.model_request_limit:limits.tool_request_limit) || executionMs>90*60_000) throw new ApiError('CONTEXT_LIMIT_EXCEEDED','整场研究预算已用尽；重试不会重置预算');
+    const total=kind==='model'?limits.model_request_limit:limits.tool_request_limit;
+    if(used >= total || executionMs>90*60_000) throw new ApiError('CONTEXT_LIMIT_EXCEEDED','整场研究预算已用尽；重试不会重置预算');
+    // 汇总预留（新run冻结）：前置阶段只能用(1-比例)，主持/聚合可用满额——前置耗尽不再拖垮最终汇总。
+    const reserve=this.summaryReserveOf(phase.run_id);
+    if(reserve&&!['host','aggregate'].includes(phase.role)) {
+      const limit=preSummaryLimit(total,reserve);
+      if(used>=limit) throw new ApiError('CONTEXT_LIMIT_EXCEEDED',`整场研究预算已用尽（前置阶段可用${limit}次，其余${Math.round(reserve*100)}%预留给最终汇总）；重试不会重置预算`);
+    }
+  }
+  private summaryReserveOf(runId: string): number {
+    const reserve=this.capabilitiesOf(runId)?.summaryReserve;
+    return typeof reserve==='number'&&reserve>0&&reserve<1?reserve:0;
+  }
+  /** 预算兜底（仅有汇总预留的run）：下一场交锋按已完成发言的单场最大消耗估算会越过前置额度时，
+   *  在开场前自动转为提前汇总（与用户提前汇总同一跳过语义，报告标early_summary），避免发言中途耗尽导致整场失败。
+   *  须在launchNext事务内调用；返回true表示已跳过剩余交锋。 */
+  private autoSummarize(runId: string, phase: Phase): boolean {
+    if(this.run(runId).mode!=='debate'||phase.batch||!['pro','con'].includes(phase.role))return false;
+    const reserve=this.summaryReserveOf(runId);
+    if(!reserve)return false;
+    const state=this.db.db.prepare('SELECT summary_requested,model_request_limit,tool_request_limit FROM research_runs WHERE run_id=?').get(runId) as {summary_requested:number;model_request_limit:number;tool_request_limit:number};
+    if(state.summary_requested)return false;
+    const speeches=new Set(this.phases(runId).filter(p=>['pro','con'].includes(p.role)&&p.status==='succeeded').map(p=>p.phase_task_id));
+    if(!speeches.size)return false;
+    const usage=(rows:Array<{id:string|null;n:number}>)=>({total:rows.reduce((sum,row)=>sum+row.n,0),peak:Math.max(0,...rows.filter(row=>row.id&&speeches.has(row.id)).map(row=>row.n))});
+    const model=usage(this.db.db.prepare('SELECT a.phase_task_id AS id,COUNT(*) AS n FROM model_requests m JOIN attempts a ON a.id=m.attempt_id WHERE m.run_id=? GROUP BY a.phase_task_id').all(runId) as Array<{id:string|null;n:number}>);
+    const tool=usage(this.db.db.prepare('SELECT phase_task_id AS id,COUNT(*) AS n FROM tool_invocations WHERE run_id=? GROUP BY phase_task_id').all(runId) as Array<{id:string|null;n:number}>);
+    const modelLimit=preSummaryLimit(state.model_request_limit,reserve),toolLimit=preSummaryLimit(state.tool_request_limit,reserve);
+    if(model.total+model.peak<=modelLimit&&tool.total+tool.peak<=toolLimit)return false;
+    this.db.db.prepare('UPDATE research_runs SET summary_requested=1 WHERE run_id=?').run(runId);
+    this.db.db.prepare(`UPDATE phase_tasks SET status='skipped',updated_at=? WHERE run_id=? AND status='pending' AND id IN (SELECT rp.phase_task_id FROM research_phases rp JOIN research_participants p ON p.id=rp.participant_id WHERE rp.run_id=? AND rp.batch IS NULL AND p.role IN ('pro','con'))`).run(now(),runId,runId);
+    this.event(runId,'research.summary.requested',{after:'current-speech-and-opening-barrier',trigger:'budget',used:{model:model.total,tool:tool.total},estimate:{model:model.peak,tool:tool.peak},limits:{model:modelLimit,tool:toolLimit}});
+    return true;
   }
   async tool(attemptId:string,name:string,args:Record<string,unknown>,userId:string):Promise<unknown> {
     const phase=this.assertActive(attemptId),view=this.view(phase.view_id!);
@@ -1113,7 +1247,7 @@ export class ResearchCoordinator {
       let resource=this.db.db.prepare('SELECT id FROM resource_versions WHERE id=?').get(source.id);
       if(!resource) {
         const resourceId=randomUUID();
-        this.db.db.prepare(`INSERT INTO resources(id,project_id,kind,display_name,current_version,visibility,created_at,updated_at) VALUES (?,?,'web',?,1,'project',?,?)`).run(resourceId,run.project_id,source.title,now(),now());
+        this.db.db.prepare(`INSERT INTO resources(id,project_id,kind,display_name,current_version,visibility,created_at,updated_at) VALUES (?,?,?,?,1,'project',?,?)`).run(resourceId,run.project_id,source.title.startsWith(RESEARCH_FILE_SOURCE_PREFIX)&&!source.url?'local':'web',source.title,now(),now());
         this.db.db.prepare('INSERT INTO resource_versions(id,resource_id,version,content_hash,locator_manifest_json,source_url,size_bytes,created_at,updated_at) VALUES (?,?,1,?,?,?,?,?,?)').run(source.id,resourceId,source.hash,JSON.stringify({researchRecordId:source.id,truncated:source.truncated}),source.url,Buffer.byteLength(source.content),now(),now());
       }
       const evidenceId=randomUUID();
@@ -1221,7 +1355,9 @@ export class ResearchCoordinator {
       const list=rejectionsByPhase.get(pid)??[];list.push({at:rejection.at,message:String(rejection.payload?.message??''),...(rejection.payload?.diagnostic?{diagnostic:rejection.payload.diagnostic}: {})});rejectionsByPhase.set(pid,list);
     }
     const verdicts=this.protocol(runId).verdicts;
-    return {report:this.report(runId),failure:failed?JSON.parse(failed.payload_json):null,rejections,
+    // 复核来源：只回传仍存在的来源研究，供界面跳回原研究（来源已删除或非复核为null）。
+    const source=this.db.db.prepare('SELECT rr.source_run_id AS id FROM research_runs rr JOIN runs s ON s.id=rr.source_run_id WHERE rr.run_id=?').get(runId) as {id:string}|undefined;
+    return {report:this.report(runId),sourceRunId:source?.id??null,failure:failed?JSON.parse(failed.payload_json):null,rejections,
       // 版本与票型由服务端下发供界面匹配字典；v2附模式配置（决策/被评对象/标准）。
       protocol:this.protocol(runId),
       phases:this.phases(runId).map(p=>{const model=JSON.parse(p.model_snapshot_json) as ResearchModel;
@@ -1240,6 +1376,7 @@ export class ResearchCoordinator {
     try {
       this.db.tx(()=>{
         phase=this.phases(runId).find(p=>p.status==='pending');
+        if(phase&&this.autoSummarize(runId,phase))phase=this.phases(runId).find(p=>p.status==='pending');
         if(!phase)return;
         this.makeView(phase);
         const number=(this.db.db.prepare('SELECT COALESCE(MAX(number),0)+1 n FROM attempts WHERE phase_task_id=?').get(phase.phase_task_id) as {n:number}).n;
@@ -1297,12 +1434,12 @@ export class ResearchCoordinator {
       const messageId=randomUUID(),messageSeq=(this.db.db.prepare('SELECT last_message_seq FROM conversations WHERE id=?').get(run.conversation_id) as {last_message_seq:number}).last_message_seq+1;
       this.db.db.prepare(`INSERT INTO messages(id,conversation_id,run_id,author_type,client_message_id,seq,visibility,state,content_json,consumed_cursor_json,created_at,updated_at) VALUES (?,?,?,'user',?,?,'public','published',?,'{"research":"next-boundary"}',?,?)`).run(messageId,run.conversation_id,runId,clientMessageId,messageSeq,JSON.stringify(objection?{text,target:objection}:{text}),now(),now());
       this.db.db.prepare('UPDATE conversations SET last_message_seq=?,updated_at=? WHERE id=?').run(messageSeq,now(),run.conversation_id);
-      const objectionRecord=objection
+      const savedRecord=objection
         ?this.record(runId,'objection','用户异议',objectionContent(objection,text),{published:true,supplementSeq:seq})
         :this.record(runId,'supplement','用户公开补充',text,{published:true,supplementSeq:seq});
-      if(objectionRecord)this.event(runId,'research.objection',{messageId,objectionId:objectionRecord.id,sequence:seq,target:objection,application:'next-unfrozen-phase',independentBatch:'fixed-baseline'});
+      if(objection)this.event(runId,'research.objection',{messageId,objectionId:savedRecord.id,sequence:seq,target:objection,application:'next-unfrozen-phase',independentBatch:'fixed-baseline'});
       else this.event(runId,'research.supplement',{messageId,sequence:seq,application:'next-unfrozen-phase',independentBatch:'fixed-baseline'});
-      return {messageId,...(objectionRecord?{objectionId:objectionRecord.id}:{}),duplicate:false};
+      return {messageId,...(objection?{objectionId:savedRecord.id}:{}),duplicate:false};
     });
   }
   requestSummary(runId:string):void {
@@ -1326,6 +1463,8 @@ export class ResearchCoordinator {
     this.owned(runId,userId);
     const run=this.run(runId);
     if(!['failed','cancelled','waiting_input'].includes(run.status))throw new ApiError('RUN_NOT_RESUMABLE','研究任务尚未停止');
+    const unknown=this.db.db.prepare(`SELECT 1 FROM tool_invocations WHERE run_id=? AND COALESCE(effect_kind,'unknown')<>'read' AND state IN ('claimed','unknown') LIMIT 1`).get(runId);
+    if(unknown)throw new ApiError('RECONCILIATION_REQUIRED','上次有执行结果未确认的修改或命令，请先核对执行结果，再继续任务');
     const phases=this.phases(runId);
     const prior=phases.find(p=>p.active_attempt_id===fromAttemptId);
     const phase=prior&&!prior.output_json?prior:prior?.output_json?phases.find(p=>p.status==='pending'&&!p.output_json):undefined;

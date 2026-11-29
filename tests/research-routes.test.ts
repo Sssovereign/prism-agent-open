@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -34,6 +34,58 @@ test('research API: 登录、CSRF、账号边界及非法模式',async t=>{
  const other=await h.fx.app.inject({method:'POST',url:'/api/v1/auth/register',payload:{username:'research-other',password:'SyntheticCheck2026!',confirmation:'SyntheticCheck2026!'}});
  assert.equal((await h.fx.app.inject({url:`/api/v1/runs/${runId}/research`,headers:{cookie:String(other.headers['set-cookie']).split(';')[0]!}})).statusCode,404);
  assert.equal((await h.fx.app.inject({url:`/api/v1/runs/${runId}/research/export`})).statusCode,401);
+});
+
+test('research API: 独立评审议题可缺省，保留手填议题，空标题与空辩论议题拒绝创建',async t=>{
+ const h=await fixture(t),url=`/api/v1/projects/${h.pid}/research`;
+ const submit=(payload:Record<string,unknown>)=>h.fx.app.inject({method:'POST',url,headers:h.headers,payload});
+ for(const [objective,expected] of [['','评审：API验收被评对象'],[undefined,'评审：API验收被评对象'],[' 核对可交付性 ','核对可交付性']] as const){
+  const created=await submit({...h.payload,objective});
+  assert.equal(created.statusCode,201,created.body);
+  const persisted=h.fx.db.db.prepare('SELECT pv.objective FROM runs r JOIN problem_versions pv ON pv.id=r.problem_version_id WHERE r.id=?').get(created.json().data.runId);
+  assert.equal(persisted?.objective,expected);
+ }
+ for(const payload of [{...h.payload,objective:'',subject:{title:' ',content:'草稿仍有效'}},{...h.payload,mode:'debate',objective:''}]){
+  const result=await submit(payload);
+  assert.equal(result.statusCode,400,result.body);
+  assert.equal(result.json().error.code,'VALIDATION_FAILED');
+ }
+ assert.equal(h.fx.db.db.prepare('SELECT COUNT(*) n FROM research_runs').get()!.n,3);
+});
+
+test('research API: 导入被评对象仅接受本项目授权内、完整且不超限的 UTF-8 文本',async t=>{
+ const h=await fixture(t),url=`/api/v1/projects/${h.pid}/research/subject-file`;
+ const grant=String(h.fx.db.db.prepare('SELECT id FROM workspace_grants WHERE project_id=?').get(h.pid)!.id);
+ const importFile=(relativePath:string,headers=h.headers,grantId=grant)=>h.fx.app.inject({method:'POST',url,headers,payload:{grantId,relativePath}});
+ const text='# 接口设计\n待核验的原文\n';
+ writeFileSync(join(h.dir,'设计.md'),text);
+ const valid=await importFile('设计.md');
+ assert.equal(valid.statusCode,200,valid.body);
+ assert.deepEqual(valid.json().data,{title:'设计.md',content:text});
+ writeFileSync(join(h.dir,'边界.txt'),'甲'.repeat(20_000));
+ assert.equal((await importFile('边界.txt')).json().data.content.length,20_000);
+ for(const [name,body,message] of [
+  ['.env.local','MOCK_VALUE=fixture',/敏感文件/],
+  ['.npmrc','test=true',/敏感文件/],
+  ['私有.pem','synthetic placeholder',/敏感文件/],
+  ['renamed.txt','-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic placeholder',/敏感文件/],
+  ['二进制.bin',Buffer.from([0,1]),/UTF-8/],
+  ['损坏编码.txt',Buffer.from([0xff,0xfe]),/UTF-8/],
+  ['长文.txt','甲'.repeat(20_001),/20,000 字符上限/],
+ ] as const){
+  writeFileSync(join(h.dir,name),body);
+  const rejected=await importFile(name);
+  assert.equal(rejected.statusCode,400,rejected.body);
+  assert.equal(rejected.json().error.code,'VALIDATION_FAILED');
+  assert.match(rejected.json().error.message,message);
+  assert.equal(rejected.json().data,undefined);
+ }
+ h.fx.db.db.prepare('UPDATE workspace_grants SET excludes_json=? WHERE id=?').run(JSON.stringify(['设计.md']),grant);
+ for(const blocked of [await importFile('设计.md'),await importFile('不存在.md'),await importFile('边界.txt',h.headers,randomUUID())])assert.equal(blocked.statusCode,404,blocked.body);
+ const other=await h.fx.app.inject({method:'POST',url:'/api/v1/auth/register',payload:{username:'subject-other',password:'SyntheticCheck2026!',confirmation:'SyntheticCheck2026!'}});
+ const foreign={cookie:String(other.headers['set-cookie']).split(';')[0]!,'x-csrf-token':other.json().data.csrfToken as string};
+ assert.equal((await importFile('边界.txt',foreign)).statusCode,404);
+ assert.equal(h.fx.db.db.prepare('SELECT COUNT(*) n FROM research_runs').get()!.n,0);
 });
 
 test('research API: 显式附件冻结元数据并携带ordinaryTools能力，越权/重复附件同形拒绝',async t=>{
@@ -121,10 +173,17 @@ test('research API: 运行中异议带目标提交与幂等冲突，终态异议
  h.fx.supervisor.research.complete(String(aggregate.id),JSON.stringify({text:'汇总',summary:'汇总摘要',claims:[],limitations:['合成验收'],objectionResponses:[{objectionId,resolution:'partial',reason:'口径按台账为准'}]}));
  const report=(await h.fx.app.inject({url:`/api/v1/runs/${runId}/research`,headers:h.headers})).json().data.report;
  assert.equal(report.objections[0].responses[0].resolution,'partial');
+ for(const objective of ['', '另一个议题']){
+  const rejected=await h.fx.app.inject({method:'POST',url:`/api/v1/projects/${h.pid}/research`,headers:h.headers,payload:{...h.payload,sourceRunId:runId,objective}});
+  assert.equal(rejected.statusCode,400,rejected.body);
+  assert.equal(rejected.json().error.code,'VALIDATION_FAILED');
+ }
  // 终态异议：随复核创建进入新run（主张+结论）
  const review=await h.fx.app.inject({method:'POST',url:`/api/v1/projects/${h.pid}/research`,headers:h.headers,payload:{mode:'jury',objective:'API研究议题',models:h.payload.models,sources:[],sourceRunId:runId,subject:{title:'被评对象',content:'固定原文'},criteria:[{id:'s1',text:'证据充分',mustHave:false}],objections:[{target:{type:'claim',claimId},text:'初判证据不足'},{target:{type:'conclusion'},text:'结论低估样本限制'}]}});
  assert.equal(review.statusCode,201,review.body);
  const inspect=(await h.fx.app.inject({url:`/api/v1/runs/${review.json().data.runId}/research`,headers:h.headers})).json().data;
+ assert.equal(inspect.sourceRunId,runId);
+ assert.equal((await h.fx.app.inject({url:`/api/v1/runs/${runId}/research`,headers:h.headers})).json().data.sourceRunId,null);
  const reviewObjections=inspect.records.filter((r:{kind:string;content:string})=>r.kind==='objection');
  assert.equal(reviewObjections.length,3);
  assert.equal(reviewObjections.filter((r:{content:string})=>!r.content.includes('"origin"')).length,2);

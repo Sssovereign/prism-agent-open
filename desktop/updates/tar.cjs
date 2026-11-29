@@ -117,7 +117,7 @@ function verifyHeaderChecksum(header) {
 
 function readHeaderName(header) {
   const name = header.toString('utf8', 0, 100).replace(/\0+$/, '');
-  const prefix = header.toString('utf8', 345, 155).replace(/\0+$/, '');
+  const prefix = header.toString('utf8', 345, 500).replace(/\0+$/, '');
   return prefix ? `${prefix}/${name}` : name;
 }
 

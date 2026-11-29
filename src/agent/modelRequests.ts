@@ -96,7 +96,9 @@ export class ModelRequestRegistry {
             const pending = tx.prepare(`SELECT COUNT(*) AS n FROM context_checkpoints WHERE attempt_id=? AND state='proposed'`).get(input.attemptId) as { n: number };
             if (pending.n > 0) throw new ApiError('CONTEXT_LIMIT_EXCEEDED', '存在未确认的压缩checkpoint，等待监督器确认后再继续');
 
-            // 4) 单attempt至多一个未终结模型请求
+            // 4) 单attempt至多一个未终结模型请求（先清理已超TTL未领取的孤儿reserved，避免永久锁死）
+            const expiredBefore = new Date(Date.now() - LIMITS.reservationTtlMs).toISOString();
+            tx.prepare(`UPDATE model_requests SET state='cancelled', error_code='RESERVATION_EXPIRED', updated_at=? WHERE attempt_id=? AND state='reserved' AND created_at < ?`).run(now, input.attemptId, expiredBefore);
             const inflight = tx.prepare(`SELECT id FROM model_requests WHERE attempt_id=? AND state IN ('reserved','started')`).get(input.attemptId) as { id: string } | undefined;
             if (inflight) throw new ApiError('REQUEST_IN_PROGRESS', '该attempt已有未终结的模型请求');
 

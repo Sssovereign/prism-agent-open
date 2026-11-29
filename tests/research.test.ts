@@ -11,6 +11,7 @@ import {saveAttachment} from '../src/agent/attachments.js';
 import {collectCachedMcpTools} from '../src/agent/mcpManager.js';
 import {deleteArchivedConversation} from '../src/projects/archive.js';
 import type {ResearchSubmission} from '../contracts/research.js';
+import type {GrantRow} from '../src/files/picker.js';
 import { researchContextChars, researchPromptRecords } from '../src/agent/researchContext.js';
 
 function fixture(t:{after(fn:()=>unknown):unknown},opts:{memoryIndex?:(projectId:string)=>string|null}={}) {
@@ -61,6 +62,36 @@ function fixture(t:{after(fn:()=>unknown):unknown},opts:{memoryIndex?:(projectId
  const advance=(runId:string)=>kernel.launchNext(runId,'test-session');
  return {db,kernel,create,createV2,v2Criteria,v2Juror,context,submission,complete,advance,attempt:()=>attemptId,userId,projectId,models,model,dir,putSettings,seedSkill,seedMcpTool,runsRow,capsOf,setVision,registerModel};
 }
+
+test('research: 三项候选分别提示正反方，两项与冻结旧版保持原任务卡',t=>{
+ const h=fixture(t);
+ const decision=(count:number)=>({proposition:'应采用哪项方案？',candidates:Array.from({length:count},(_,i)=>({text:`方案 ${i+1}`}))});
+ const two=h.createV2('debate',{decision:decision(2)});
+ assert.doesNotMatch(h.context().prompt,/多候选角色分工/);
+ h.complete();h.advance(two.runId);
+ assert.doesNotMatch(h.context().prompt,/多候选角色分工/);
+ const three=h.createV2('debate',{decision:decision(3)});
+ assert.match(h.context().prompt,/负责提案与推进/);
+ assert.doesNotMatch(h.context().prompt,/负责质疑与压力测试/);
+ h.complete();h.advance(three.runId);
+ assert.match(h.context().prompt,/负责质疑与压力测试.*全部候选/);
+ assert.doesNotMatch(h.context().prompt,/负责提案与推进/);
+ const old=h.createV2('debate',{decision:decision(3)}),prior=h.attempt();
+ const snapshot=JSON.parse(String(h.db.db.prepare('SELECT config_snapshot_json FROM runs WHERE id=?').get(old.runId)!.config_snapshot_json));
+ delete snapshot.researchCapabilities.candidateRoleBrief;
+ h.db.db.prepare("UPDATE runs SET status='failed',config_snapshot_json=? WHERE id=?").run(JSON.stringify(snapshot),old.runId);
+ h.db.db.prepare("UPDATE attempts SET status='failed' WHERE id=?").run(prior);
+ h.db.db.prepare("UPDATE phase_tasks SET status='failed' WHERE active_attempt_id=?").run(prior);
+ h.kernel.retry(old.runId,h.userId,'test-session',prior);
+ assert.doesNotMatch(h.context().prompt,/多候选角色分工/);
+ assert.match(h.context().prompt,/候选方案（ID：文本）/);
+ assert.deepEqual(JSON.parse(String(h.db.db.prepare('SELECT config_snapshot_json FROM runs WHERE id=?').get(old.runId)!.config_snapshot_json)),snapshot);
+ const legacy=h.create('debate',{decision:decision(3)});
+ assert.equal(h.kernel.protocol(legacy.runId).policyVersion,'research-v1');
+ assert.equal(h.capsOf(legacy.runId)?.candidateRoleBrief,undefined);
+ assert.doesNotMatch(h.context().prompt,/多候选角色分工/);
+ assert.throws(()=>h.create('jury',{objective:'',subject:{title:'旧版',content:'材料'}}),/研究议题须为/);
+});
 
 test('research: 完整辩论原文引证、回应、规范报告和数据库一致',t=>{
  const h=fixture(t),r=h.create();
@@ -611,7 +642,12 @@ test('research: 新版任务卡匹配普通Agent读取能力，旧v1提示保持
  assert.ok(prompt.includes('[研究任务卡 research-task-card-v1]'));
  assert.ok(prompt.includes('独立初判'));
  assert.ok(prompt.includes('read_file'));
- assert.ok(prompt.includes('项目读取结果和图片可用于分析，但目前不生成结构化引证'));
+ assert.ok(prompt.includes('read_file 读到的项目文本文件会自动保存为研究资料'));
+ // 早于fileSources快照位的ordinaryTools run保持旧说明（不随升级漂移）
+ const snap=JSON.parse((h.db.db.prepare('SELECT config_snapshot_json FROM runs WHERE id=?').get(modern.runId) as {config_snapshot_json:string}).config_snapshot_json) as {researchCapabilities:Record<string,unknown>};
+ delete snap.researchCapabilities.fileSources;
+ h.db.db.prepare('UPDATE runs SET config_snapshot_json=? WHERE id=?').run(JSON.stringify(snap),modern.runId);
+ assert.ok(h.context().prompt.includes('项目读取结果和图片可用于分析，但目前不生成结构化引证'));
  assert.ok(!prompt.includes('不能读取本地文件'));
  assert.ok(!prompt.includes('只能使用固定研究视图'));
  assert.ok(prompt.includes('criterionEvaluations'));
@@ -1064,4 +1100,78 @@ test('research: 装配v2纯函数——240k顶/未知窗口保守/1200预览/url
  // 越界previewChars被夹到0—8000
  const clamped=researchPromptRecords([record],50_000,{previewChars:999_999}).records[0] as {content:string};
  assert.equal(clamped.content.length,2000);
+});
+
+
+test('research: read_file读到的项目文件归档为本阶段source，可逐字引证并登记为local资源；敏感/排除/变化文件不归档，旧run原样',async t=>{
+ const h=fixture(t),r=h.createV2('debate');
+ assert.equal(h.capsOf(r.runId)!.fileSources,true);
+ assert.equal(h.capsOf(r.runId)!.summaryReserve,0.15);
+ const grant={canonical_root:h.dir,excludes_json:JSON.stringify(['secret'])} as unknown as GrantRow;
+ const notes='第一行\n迁移成本预计为三人月。\n';
+ writeFileSync(join(h.dir,'notes.md'),notes);writeFileSync(join(h.dir,'.env'),'KEY=1');
+ mkdirSync(join(h.dir,'secret'),{recursive:true});writeFileSync(join(h.dir,'secret','a.md'),'机密');
+ const read=(path:string,content:string)=>({path,hash:createHash('sha256').update(content).digest('hex'),sizeBytes:Buffer.byteLength(content),totalLines:3,startLine:1,content:'1\t第一行',truncated:true});
+ const first=await h.kernel.archiveFileRead(h.attempt(),grant,read('notes.md',notes)) as {sourceId?:string;sourceNote?:string;content:string};
+ assert.ok(first.sourceId,'应返回可引证的sourceId');assert.equal(first.content,'1\t第一行','读取结果本身保持原样');
+ const again=await h.kernel.archiveFileRead(h.attempt(),grant,read('notes.md',notes)) as {sourceId?:string};
+ assert.equal(again.sourceId,first.sourceId,'视野内同路径同内容复用同一份资料');
+ const source=h.kernel.records(r.runId).find(x=>x.id===first.sourceId)!;
+ assert.equal(source.kind,'source');assert.equal(source.content,notes,'保存整份文件而非读取片段');assert.equal(source.title,'项目文件 · notes.md');
+ for(const [path,content,reason] of [['.env','KEY=1',/敏感文件/],['secret/a.md','机密',/排除规则/],['notes.md','旧内容',/读取期间发生变化/]] as const){
+  const out=await h.kernel.archiveFileRead(h.attempt(),grant,read(path,content)) as {sourceId?:string;sourceNote?:string};
+  assert.equal(out.sourceId,undefined,path);assert.match(out.sourceNote!,reason);
+ }
+ assert.equal(h.kernel.records(r.runId).filter(x=>x.kind==='source').length,2,'只多出notes.md一份');
+ // 逐字引用文件原文→证据入库登记为local资源
+ h.complete({claims:[{key:'c1',text:'迁移成本有估算',evidence:[{sourceId:first.sourceId!,quote:'迁移成本预计为三人月'}],respondsTo:[]}]});
+ h.advance(r.runId);h.complete();
+ const kind=h.db.db.prepare('SELECT r.kind FROM evidence e JOIN resource_versions v ON v.id=e.resource_version_id JOIN resources r ON r.id=v.resource_id WHERE e.run_id=? AND e.excerpt=?').get(r.runId,'迁移成本预计为三人月') as {kind:string}|undefined;
+ assert.equal(kind?.kind,'local');
+ assert.equal(h.db.db.prepare('PRAGMA foreign_key_check').all().length,0);
+ // 旧run（固定v1，无fileSources）原样返回
+ const legacy=fixture(t);legacy.create();
+ const plain=await legacy.kernel.archiveFileRead(legacy.attempt(),grant,read('notes.md',notes)) as {sourceId?:string;sourceNote?:string};
+ assert.equal(plain.sourceId,undefined);assert.equal(plain.sourceNote,undefined);
+});
+
+function seedToolCalls(db:Db,runId:string,attemptId:string,n:number){
+ const pt=(db.db.prepare('SELECT phase_task_id FROM attempts WHERE id=?').get(attemptId) as {phase_task_id:string}).phase_task_id,time=new Date().toISOString();
+ for(let i=0;i<n;i++){const id=randomUUID();db.db.prepare(`INSERT INTO tool_invocations(id,run_id,phase_task_id,attempt_id,call_key,tool_name,tool_version,args_hash,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'x','succeeded',?,?)`).run(id,runId,pt,attemptId,id,'read_file','v1',time,time);}
+}
+
+test('research: 新run为最终汇总预留15%额度，前置阶段先触顶、主持可用满额；旧run无预留',t=>{
+ const h=fixture(t),r=h.createV2('debate');
+ h.db.db.prepare('UPDATE research_runs SET tool_request_limit=20 WHERE run_id=?').run(r.runId);
+ seedToolCalls(h.db,r.runId,h.attempt(),16);assert.doesNotThrow(()=>h.kernel.checkBudget(h.attempt(),'tool'));
+ seedToolCalls(h.db,r.runId,h.attempt(),1);assert.throws(()=>h.kernel.checkBudget(h.attempt(),'tool'),/前置阶段可用17次，其余15%预留给最终汇总/);
+ h.db.db.prepare('DELETE FROM tool_invocations WHERE run_id=?').run(r.runId);
+ for(let i=0;i<4;i++){h.complete();h.advance(r.runId);}
+ assert.equal(h.context().phase.role,'host');
+ seedToolCalls(h.db,r.runId,h.attempt(),19);assert.doesNotThrow(()=>h.kernel.checkBudget(h.attempt(),'tool'),'主持可用预留部分');
+ seedToolCalls(h.db,r.runId,h.attempt(),1);assert.throws(()=>h.kernel.checkBudget(h.attempt(),'tool'),/整场研究预算已用尽；/);
+ const legacy=fixture(t),old=legacy.create();
+ legacy.db.db.prepare('UPDATE research_runs SET tool_request_limit=20 WHERE run_id=?').run(old.runId);
+ seedToolCalls(legacy.db,old.runId,legacy.attempt(),19);
+ assert.doesNotThrow(()=>legacy.kernel.checkBudget(legacy.attempt(),'tool'),'旧run沿用发起时的满额语义');
+});
+
+test('research: 交锋开场前预估会越过前置额度时自动转提前汇总，报告如实标early_summary',t=>{
+ const h=fixture(t),r=h.createV2('debate');
+ h.db.db.prepare('UPDATE research_runs SET tool_request_limit=40 WHERE run_id=?').run(r.runId);
+ // 两份初稿各用15次：已用30+单场峰值15=45 > 前置上限34 → 第一场交锋开场前转汇总
+ seedToolCalls(h.db,r.runId,h.attempt(),15);h.complete();h.advance(r.runId);
+ seedToolCalls(h.db,r.runId,h.attempt(),15);h.complete();h.advance(r.runId);
+ assert.equal(h.context().phase.role,'host','剩余交锋应被跳过，直接进入主持');
+ const event=h.db.db.prepare("SELECT payload_json FROM run_events WHERE run_id=? AND type='research.summary.requested'").get(r.runId) as {payload_json:string};
+ assert.equal(JSON.parse(event.payload_json).trigger,'budget');
+ h.complete({summary:'按已发布发言提前汇总'});
+ assert.equal(h.kernel.report(r.runId)!.execution,'early_summary');
+ assert.equal(h.db.db.prepare('SELECT partial FROM runs WHERE id=?').get(r.runId)!.partial,1);
+ // 额度充足时不触发：两份初稿各5次
+ const ok=fixture(t),run=ok.createV2('debate');
+ ok.db.db.prepare('UPDATE research_runs SET tool_request_limit=40 WHERE run_id=?').run(run.runId);
+ for(let k=0;k<2;k++){seedToolCalls(ok.db,run.runId,ok.attempt(),5);ok.complete();ok.advance(run.runId);}
+ assert.equal(ok.context().phase.role,'pro');
+ assert.equal(ok.db.db.prepare("SELECT COUNT(*) n FROM run_events WHERE run_id=? AND type='research.summary.requested'").get(run.runId)!.n,0);
 });

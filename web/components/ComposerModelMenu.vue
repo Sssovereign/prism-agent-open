@@ -64,7 +64,9 @@ const currentGroupSelected = computed(() => Boolean(selectedGroup.value) && view
 const selectedModel = computed(() => selectedGroup.value?.items.find(item => item.value === props.binding) ?? null);
 const model = computed(() => {
   if (!selectedModel.value) return null;
-  const [configId, modelId] = props.binding.split(':');
+  const sep = props.binding.indexOf(':');
+  if (sep <= 0) return null;
+  const configId = props.binding.slice(0, sep), modelId = props.binding.slice(sep + 1);
   return props.configs.find(config => config.id === configId)?.models.find(item => item.modelId === modelId && item.enabled) ?? null;
 });
 const sliderLevels = computed<ThoughtLevelOption[]>(() => (model.value?.thinkingLevels ?? []).map(level => ({ value: level, label: THINKING_LEVEL_LABELS[level as keyof typeof THINKING_LEVEL_LABELS] ?? level })));
@@ -223,7 +225,8 @@ function chooseProvider(group: ProviderGroup) {
   if(props.disabled||props.busy)return;
   closeSub();
   if (!group.items.length) return;
-  const modelId = props.binding.split(':')[1] ?? '';
+  const sep = props.binding.indexOf(':');
+  const modelId = sep > 0 ? props.binding.slice(sep + 1) : '';
   const target = group.items.find(item => item.value === `${group.key}:${modelId}`) ?? group.items[0]!;
   if (target.value !== props.binding) emit('select-model', target.value);
 }

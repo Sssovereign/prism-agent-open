@@ -150,7 +150,8 @@ const GUARD_RULES: GuardRule[] = [
 
 /** 分类命中返回首个规则（id+说明），未命中返回null。纯函数，无IO。 */
 export function classifyWindowsDanger(command: string): CommandGuardHit | null {
-    if (!command || command.length > 16384) return null;
+    if (!command) return null;
+    if (command.length > 16384) return { ruleId: 'command_too_long', message: '命令长度超过安全检查上限，需人工确认' };
     const stmts = statements(command);
     if (stmts.length === 0) return null;
     for (const rule of GUARD_RULES) {

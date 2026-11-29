@@ -47,7 +47,7 @@ import SlashHelpDialog from './components/SlashHelpDialog.vue';
 import type {ApprovalMode} from '../contracts/permissions';
 import { APPROVAL_MODES, isApprovalMode } from '../contracts/permissions';
 import { ComposerSubmissionLedger } from './view-model/composerSubmission';
-import { normalizeDecision } from './view-model/research';
+import { normalizeDecision, juryDraftIssue, effectiveJuryObjective, jurySubjectFromReply } from './view-model/research';
 import UpdateBanner from './components/UpdateBanner.vue';
 import { startUpdatePolling } from './updateNotice';
 
@@ -80,10 +80,14 @@ watch(roleBindings,value=>{if(username.value)try{localStorage.setItem(`prism-rol
 watch(binding,value => { if(username.value) try { localStorage.setItem(`prism-model:${username.value}`,value); } catch { /* optional non-secret preference */ } thinkingOverride.value=''; });
 // 任务窗口思考强度覆盖（''=跟随设置档位）。改档位即时写回模型条目（对齐ZCode persistAsWorkspaceLastUsed：
 // 记住上次选择，下次任务与设置页同步）；写回失败（如他处已改配置）静默跳过，本次任务仍随建单覆盖值生效
+function parseBinding(value: string): [string, string] {
+  const sep = value.indexOf(':');
+  return sep > 0 ? [value.slice(0, sep), value.slice(sep + 1)] : ['', ''];
+}
 const thinkingOverride = ref('');
 async function onThinkingLevelChange(value:string){
   thinkingOverride.value=value;
-  const [configId, modelId] = binding.value.split(':');
+  const [configId, modelId] = parseBinding(binding.value);
   if (!configId || !modelId) return;
   const config = configs.value.find(c => c.id === configId);
   if (!config) return;
@@ -139,13 +143,16 @@ const researchDecision=ref<{proposition:string;candidates:Array<{text:string}>}|
 const researchSubject=ref<{title:string;content:string}|null>(null);
 const researchCriteria=ref<Array<{text:string;mustHave:boolean}>>([{text:'',mustHave:false}]);
 const researchReviewSource=ref<string|null>(null);
+// 复核议题须与来源研究逐字一致（后端校验）；记录原议题供提示、恢复与提交前比对。
+const researchReviewObjective=ref<string|null>(null);
+const researchSetupReveal=ref(0);
 // 能力扩展（发起时显式挑字段，服务端冻结）：技能改由已启用技能装配自动下发（与普通任务同一份清单）；
 // MCP仍为只读声明工具显式勾选。
 const researchMcpToolIds=ref<string[]>([]);
 // 终态异议：随复核创建进入新run（后端校验目标指向来源研究的已发布主张或结论）。
 const pendingObjections=ref<Array<{target:unknown;text:string}>>([]);
 function resetResearchDraft(){
- researchDecision.value=null;researchSubject.value=null;researchCriteria.value=[{text:'',mustHave:false}];researchReviewSource.value=null;pendingObjections.value=[];researchMcpToolIds.value=[];
+ researchDecision.value=null;researchSubject.value=null;researchCriteria.value=[{text:'',mustHave:false}];researchReviewSource.value=null;researchReviewObjective.value=null;pendingObjections.value=[];researchMcpToolIds.value=[];
 }
 function researchChoices(mode:'debate'|'jury'){
  const actors=mode==='debate'?['pro','con','host']:['juror1','juror2','juror3','aggregate'];
@@ -155,14 +162,43 @@ function reviewResearch(draft:ResearchReviewDraft){
  if(!realSession.value||busy.value)return;
  resetResearchDraft();
  researchSubject.value=draft.subject;
+ if(draft.criteria?.length)researchCriteria.value=draft.criteria;
  researchReviewSource.value=draft.sourceRunId;
+ researchReviewObjective.value=draft.objective;
  pendingObjections.value=draft.objections;
  workMode.value='jury';
  closeRealSession();
  activeConversationId.value=null;
  objective.value=draft.objective;
  error.value='';
- void nextTick(()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus());
+ revealJuryField(draft.subject?.content?.trim()?'criteria':'subject');
+}
+function reviewAssistantReply(text:string){
+ if(!text.trim()||busy.value||realSession.value?.isActive.value)return;
+ const {subject,truncated}=jurySubjectFromReply(text);
+ newTask();
+ workMode.value='jury';
+ objective.value='';
+ researchSourceText.value='';
+ researchSubject.value=subject;
+ revealJuryField('criteria');
+ if(truncated)toast(t('research.review.replyTruncated'),{variant:'warning'});
+}
+// 展开研究设置并定位到第一个待填的评审字段（复核入口与提交校验共用）。
+function revealJuryField(field:'subject'|'criteria'){
+ researchSetupReveal.value++;
+ void nextTick(()=>requestAnimationFrame(()=>{
+  const selector=field==='subject'?'.research-jury .jury-subject input, .research-jury .jury-subject textarea':'.research-jury .criterion-row input[type="text"]';
+  const inputs=[...document.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>(selector)];
+  (inputs.find(input=>!input.value.trim())??inputs[0])?.focus();
+ }));
+}
+function restoreReviewObjective(){if(researchReviewObjective.value!==null)objective.value=researchReviewObjective.value;}
+// 取消复核：退回普通独立评审，保留已填议题、被评对象与标准；终态异议只能随复核提交，一并丢弃。
+function cancelReview(){
+ const text=objective.value;
+ researchReviewSource.value=null;researchReviewObjective.value=null;pendingObjections.value=[];
+ objective.value=text;
 }
 // —— 阶段④续聊与执行交接：研究面板恢复、继续对话、交接草稿 ——
 const researchPanel=ref<InstanceType<typeof ResearchPanel>>();
@@ -199,7 +235,7 @@ const uploadControllers=new Map<string,AbortController>();
 const composerAttachments=computed({get:()=>attachmentDrafts[draftKey.value]??[],set:(items:ComposerAttachment[])=>{attachmentDrafts[draftKey.value]=items;}});
 const attachmentUploading=computed(()=>!!uploadScopes[draftKey.value]);
 const selectedModelVision = computed<boolean>(() => {
-  const [configId, modelId] = binding.value.split(':');
+  const [configId, modelId] = parseBinding(binding.value);
   const config = configs.value.find(c => c.id === configId);
   const model = config?.models.find(m => m.modelId === modelId);
   if (!config || !model) return true; // 未选模型不拦：附件入口由其他条件约束
@@ -542,7 +578,8 @@ function reconcileBrowserActivity() {
   if (!(drawerOpen.value && drawerTab.value === 'browser')) openBrowserTab();
 }
 document.addEventListener('visibilitychange', reconcileBrowserActivity);
-// needs_reconciliation（有未确认写入的中断）必须可停止：该状态的系统出口就是cancel后再重试
+window.addEventListener('focus', reconcileBrowserActivity);
+// 待核对任务允许停止，让用户核对文件或外部结果后继续会话。
 const canStop = computed(() => !!realSession.value && (realSession.value.isActive.value || ['waiting_input', 'needs_reconciliation'].includes(realSession.value.status.value)));
 const headerStatus = computed(() => {
   if (!realSession.value) return null;
@@ -608,17 +645,25 @@ function newTask() {
 }
 
 async function create() {
-  if (attachmentUploading.value || busy.value || permissionSaving.value || !objective.value.trim()) return;
+  if (attachmentUploading.value || busy.value || permissionSaving.value) return;
+  const researchMode=workMode.value==='ordinary'?null:workMode.value;
+  const key = draftKey.value, draftText = objective.value, revision=draftRevisions[key]??0;
+  if (researchMode==='jury') {
+    if(researchReviewSource.value&&draftText.trim()!==researchReviewObjective.value?.trim()){
+      toast(t('app.reviewObjectiveChanged'),{variant:'warning'});return;
+    }
+    const issue=juryDraftIssue(researchSubject.value,researchCriteria.value);
+    if(issue){toast(t(issue==='subject'?'app.jurySubjectIncomplete':'app.juryCriteriaIncomplete'),{variant:'warning'});revealJuryField(issue);return;}
+  } else if (!draftText.trim()) return;
+  const text=researchMode==='jury'&&!researchReviewSource.value?effectiveJuryObjective(draftText,researchSubject.value):draftText;
   if(!binding.value){openSettings('models');return;}
   const generation = sessionGeneration, epoch = projectEpoch;
-  const key = draftKey.value, text = objective.value, revision=draftRevisions[key]??0;
   const scopeSession=realSession.value, scopeConversation=activeConversationId.value;
   if (!projectId.value || !grantId.value) { setGuidanceError(t('app.createProjectGuidance')); return; }
-  const [modelConfigId, modelId] = binding.value.split(':');
+  const [modelConfigId, modelId] = parseBinding(binding.value);
   if (!modelConfigId || !modelId) { setGuidanceError(t('app.invalidModelBinding')); return; }
   busy.value = true; error.value = '';
   try {
-    const researchMode=workMode.value==='ordinary'?null:workMode.value;
     // 决定草稿就绪门控：命题回退/候选剔空后仍不达标（如候选<2）阻止提交并提示，不静默降级为「无决定」。
     // 修表单提交失败：提交载荷必须用归一化结果（命题回退议题、候选剔空）——原样发送草稿会把
     // 空命题/空候选行直接打给后端（HTTP 400），与「留空沿用议题」的界面提示自相矛盾。
@@ -630,7 +675,7 @@ async function create() {
     }
     const created = await v1<{ runId: string; conversationId: string; status: string }>(`/api/v1/projects/${encodeURIComponent(projectId.value)}/${researchMode?'research':'runs'}`, {
       method: 'POST', body: JSON.stringify(researchMode?{mode:researchMode,objective:text,rounds:researchRounds.value,models:researchChoices(researchMode),
-        sources:researchSourceText.value.trim()?[{title:t('app.sharedSourceTitle'),content:researchSourceText.value}]:[],
+        sources:researchSourceText.value.trim()?[{title:t(researchMode==='jury'?'app.reviewSourceTitle':'app.sharedSourceTitle'),content:researchSourceText.value}]:[],
         // 显式图片附件：走同一套上传链路（saveAttachment），服务端创建时冻结元数据并按角色核验vision
         attachmentIds:composerAttachments.value.map(a=>a.id),
         ...(decisionPayload?{decision:decisionPayload}:{}),
@@ -643,8 +688,8 @@ async function create() {
     clearComposerAttachments(key);
     pushPromptHistory(text);
     const stillInScope=realSession.value===scopeSession && activeConversationId.value===scopeConversation && draftKey.value===key;
-    if(stillInScope){researchReviewSource.value=null;pendingObjections.value=[];researchHandoffDraft.value=null;}
-    if (drafts[key] === text && (draftRevisions[key]??0)===revision) delete drafts[key];
+    if(stillInScope){researchReviewSource.value=null;researchReviewObjective.value=null;pendingObjections.value=[];researchHandoffDraft.value=null;}
+    if ((drafts[key]??'') === draftText && (draftRevisions[key]??0)===revision) delete drafts[key];
     realRunMeta.value = { ...realRunMeta.value, [created.runId]: { objective: text, conversationId: created.conversationId, status: created.status, createdAt: new Date().toISOString() } };
     if (stillInScope) await openRealRun(created.runId);
   } catch (e) {
@@ -701,7 +746,7 @@ async function onForkEdit(payload: { messageId: string; text: string; onSuccess?
   const current = realSession.value;
   if (!current || busy.value) return;
   if (!binding.value) { openSettings('models'); return; }
-  const [modelConfigId, modelId] = binding.value.split(':');
+  const [modelConfigId, modelId] = parseBinding(binding.value);
   if (!modelConfigId || !modelId) { setGuidanceError(t('app.invalidModelBinding')); return; }
   const conversationId = currentConversationId(),epoch=projectEpoch,generation=sessionGeneration;
   busy.value = true; error.value = '';
@@ -913,7 +958,7 @@ async function enqueueCurrent(){
 function onKeydown(e: KeyboardEvent) {
   if(ignoredKeyEvent(e))return;
   const combo=shortcutFromEvent(e),action=SHORTCUT_COMMANDS.find(c=>shortcuts.value[c.id]&&shortcuts.value[c.id]===combo)?.id;
-  if (settingsOpen.value || projectDialogOpen.value || !!editProject.value || sidebarModalOpen.value || slashHelpOpen.value || globalShortcutBlocked()) return;
+  if (settingsOpen.value || projectDialogOpen.value || !!editProject.value || sidebarModalOpen.value || slashHelpOpen.value || !!handoffDialog.value || globalShortcutBlocked()) return;
   if (e.key === 'Tab' && overlayKind.value) {
     const items = [...document.querySelectorAll<HTMLElement>(`.${overlayKind.value} button:not(:disabled), .${overlayKind.value} input:not(:disabled), .${overlayKind.value} select:not(:disabled), .${overlayKind.value} a[href]`)].filter(el => el.getClientRects().length && el.tabIndex >= 0);
     const first = items[0], last = items[items.length - 1];
@@ -966,6 +1011,7 @@ onUnmounted(() => {
   systemTheme.removeEventListener('change', onSystemTheme);
   resizeCleanup?.(); if(shellAnimationTimer)clearTimeout(shellAnimationTimer);
   document.removeEventListener('visibilitychange', reconcileBrowserActivity);
+  window.removeEventListener('focus', reconcileBrowserActivity);
 });
 </script>
 
@@ -974,7 +1020,7 @@ onUnmounted(() => {
   <UpdateBanner @refresh="reloadPage" />
   <LoginView v-if="authState === 'anon'" @authenticated="onAuthenticated" />
   <p v-else-if="authState === 'checking'" class="boot-note">{{t('app.bootChecking')}}</p>
-  <div v-else :inert="settingsOpen || projectDialogOpen || !!editProject || sidebarModalOpen || slashHelpOpen" class="shell" :class="{ 'with-drawer': drawerOpen, 'with-outputs': drawerOpen && drawerTab === 'delivery', 'sb-open': sidebarOpen, 'sb-collapsed': sidebarCollapsed, 'shell-animating':shellAnimating }" :style="{ '--sidebar-width': `${sidebarWidth}px`, '--drawer-width': `${drawerWidth}px` }" @transitionend="finishShellTransition">
+  <div v-else :inert="settingsOpen || projectDialogOpen || !!editProject || sidebarModalOpen || slashHelpOpen || !!handoffDialog" class="shell" :class="{ 'with-drawer': drawerOpen, 'with-outputs': drawerOpen && drawerTab === 'delivery', 'sb-open': sidebarOpen, 'sb-collapsed': sidebarCollapsed, 'shell-animating':shellAnimating }" :style="{ '--sidebar-width': `${sidebarWidth}px`, '--drawer-width': `${drawerWidth}px` }" @transitionend="finishShellTransition">
     <TaskSidebar ref="taskSidebar" :shortcuts="shortcuts"
       :inert="overlayKind === 'drawer' || viewportWidth < 1024 && !sidebarOpen || viewportWidth >= 1024 && sidebarCollapsed" :projects="projects" :project-id="projectId" :conversation-id="activeConversationId" :selected-id="selectedId" :refresh-key="realSession ? `${realSession.runId}:${realSession.status.value}` : ''" :username="username" :project-name="projectName"
       @select-project="selectWorkspaceProject" @create-project="openCreateProject" @open-task="openSidebarTask" @project-task="projectNewTask" @project-files="projectFiles" @projects-updated="onSidebarProjects" @task-archived="onTaskArchived" @modal-change="sidebarModalOpen=$event" @new-task="newTask" @logout="logout" @open-files="openFiles" @open-settings="openSettings($event)" @close-sidebar="sidebarOpen=false" @edit-project="editProject=$event"
@@ -993,16 +1039,16 @@ onUnmounted(() => {
       <div v-if="realSession&&contextHistoryOpen" class="context-history-seat"><ContextHistoryPanel :run-id="realSession.runId"/></div>
       <div ref="timeline" class="timeline-scroll" @scroll="updateRailActive">
         <template v-if="realSession&&workMode!=='ordinary'">
-          <ResearchPanel :key="realSession.runId" ref="researchPanel" :run-id="realSession.runId" :mode="workMode" :objective="realObjective" :status="realSession.status.value" :failure="realSession.failure.value?.message||realSession.stopReason.value||undefined" :busy="busy" @retry="retryRun(realSession.runId)" @review="reviewResearch" @settings="openSettings('models')" @continue="continueConversation" @handoff="handoffDialog={prefill:$event,sourceRunId:realSession.runId}" />
+          <ResearchPanel :key="realSession.runId" ref="researchPanel" :run-id="realSession.runId" :mode="workMode" :objective="realObjective" :status="realSession.status.value" :failure="realSession.failure.value?.message||realSession.stopReason.value||undefined" :busy="busy" @retry="retryRun(realSession.runId)" @review="reviewResearch" @settings="openSettings('models')" @continue="continueConversation" @handoff="handoffDialog={prefill:$event,sourceRunId:realSession.runId}" @open-source="openRealRun" />
         </template>
         <template v-else-if="realSession&&restoredResearch">
           <section class="research-restore">
             <header class="research-restore-bar"><span>{{t('research.restoreTitle')}}</span><button class="text-btn" type="button" :aria-expanded="researchRestoreOpen" @click="researchRestoreOpen=!researchRestoreOpen">{{researchRestoreOpen?t('research.restoreCollapse'):t('research.restoreExpand')}}</button></header>
-            <ResearchPanel v-if="researchRestoreOpen" :key="restoredResearch.runId" ref="researchPanel" :with-rail="false" :run-id="restoredResearch.runId" :mode="restoredResearch.mode" :objective="restoredResearch.objective||realObjective" :status="restoredResearch.status" :busy="busy" @review="reviewResearch" @settings="openSettings('models')" @continue="continueConversation" @handoff="handoffDialog={prefill:$event,sourceRunId:restoredResearch.runId}" />
+            <ResearchPanel v-if="researchRestoreOpen" :key="restoredResearch.runId" ref="researchPanel" :with-rail="false" :run-id="restoredResearch.runId" :mode="restoredResearch.mode" :objective="restoredResearch.objective||realObjective" :status="restoredResearch.status" :busy="busy" @review="reviewResearch" @settings="openSettings('models')" @continue="continueConversation" @handoff="handoffDialog={prefill:$event,sourceRunId:restoredResearch.runId}" @open-source="openRealRun" />
           </section>
-          <RealTimeline ref="realTimeline" :session="realSession" :objective="realObjective" :follow-output="preferences.followOutput" :busy="busy" :retrying="retryingRunId===realSession.runId" @open-settings="openSettings('models')" @resume="resumeRun" @retry="retryRun" @fork-edit="onForkEdit" @fork="onFork" />
+          <RealTimeline ref="realTimeline" :session="realSession" :objective="realObjective" :follow-output="preferences.followOutput" :busy="busy" :retrying="retryingRunId===realSession.runId" @open-settings="openSettings('models')" @resume="resumeRun" @retry="retryRun" @fork-edit="onForkEdit" @fork="onFork" @review-reply="reviewAssistantReply" />
         </template>
-        <RealTimeline ref="realTimeline" v-else-if="realSession" :session="realSession" :objective="realObjective" :follow-output="preferences.followOutput" :busy="busy" :retrying="retryingRunId===realSession.runId" @open-settings="openSettings('models')" @resume="resumeRun" @retry="retryRun" @fork-edit="onForkEdit" @fork="onFork" />
+        <RealTimeline ref="realTimeline" v-else-if="realSession" :session="realSession" :objective="realObjective" :follow-output="preferences.followOutput" :busy="busy" :retrying="retryingRunId===realSession.runId" @open-settings="openSettings('models')" @resume="resumeRun" @retry="retryRun" @fork-edit="onForkEdit" @fork="onFork" @review-reply="reviewAssistantReply" />
         <div v-else class="empty-state">
           <PrismLogo class="empty-logo" />
           <h2>{{ workMode === 'ordinary' ? t('app.empty.ordinary.title') : workMode === 'debate' ? t('app.empty.debate.title') : t('app.empty.jury.title') }}</h2>
@@ -1012,7 +1058,7 @@ onUnmounted(() => {
       </div>
       <TodoPanel v-if="realSession" :plan="realSession.todos.value" :is-streaming="realSession.isActive.value" />
       <div v-if="!realSession||workMode==='ordinary'||realSession.status.value!=='succeeded'" class="composer-seat" :class="{'has-session': !!realSession, 'has-research': !realSession&&workMode!=='ordinary'}">
-      <ResearchSetup v-if="!realSession&&workMode!=='ordinary'" :mode="workMode" :configs="configs" :binding="binding" v-model:models="researchModels" v-model:rounds="researchRounds" v-model:source-text="researchSourceText" v-model:decision="researchDecision" v-model:subject="researchSubject" v-model:criteria="researchCriteria" v-model:mcp-tool-ids="researchMcpToolIds" :objective="objective" :project-id="projectId" />
+      <ResearchSetup v-if="!realSession&&workMode!=='ordinary'" :mode="workMode" :configs="configs" :binding="binding" v-model:models="researchModels" v-model:rounds="researchRounds" v-model:source-text="researchSourceText" v-model:decision="researchDecision" v-model:subject="researchSubject" v-model:criteria="researchCriteria" v-model:mcp-tool-ids="researchMcpToolIds" :objective="objective" :project-id="projectId" :grant-id="grantId" :review-objective="researchReviewSource?researchReviewObjective:null" :reveal-token="researchSetupReveal" @restore-objective="restoreReviewObjective" @cancel-review="cancelReview" />
       <ConversationQueuePanel v-if="realSession&&workMode==='ordinary'" ref="queuePanel" :run-id="realSession.runId" :active="realSession.isActive.value" @sent="$event!==realSession?.runId&&openRealRun($event)"/>
       <ErrorBanner v-if="error" :message="error" :detail="errorMeta?.detail" :code="errorMeta?.code" :request-id="errorMeta?.requestId" :action-label="errorMeta?.action?.label" dismissible @action="runErrorAction" @dismiss="clearError"/>
       <UserQuestionPanel v-if="realSession?.pendingQuestion.value" :key="realSession.pendingQuestion.value.id" :session="realSession" :request="realSession.pendingQuestion.value"/>
@@ -1034,10 +1080,10 @@ onUnmounted(() => {
     <div class="sidebar-resize" :inert="!!overlayKind" role="separator" :aria-label="t('app.resizeSidebar')" aria-orientation="vertical" :aria-valuemin="264" :aria-valuemax="Math.max(264, Math.floor(viewportWidth * .5))" :aria-valuenow="sidebarWidth" tabindex="0" @pointerdown="beginSidebarResize" @keydown="resizeSidebarKey" @dblclick="sidebarWidth = 264; saveSidebar()"></div>
     <button v-if="overlayKind" class="scrim" type="button" :aria-label="t('app.closeOverlay')" @click="drawerOpen = sidebarOpen = false"></button>
     <InspectorDrawer :key="filesGeneration"
-      :open="drawerOpen" :tab="drawerTab" :width="drawerWidth" :min-width="drawerBounds.min" :max-width="drawerBounds.max" @update:width="setDrawerWidth" @resizing="onDrawerResizing" :active-project-id="projectId" :real-run-id="realSession?.runId ?? ''" :refresh-key="realSession?.status.value" :suppressed="settingsOpen || projectDialogOpen || !!editProject || sidebarModalOpen || slashHelpOpen"
+      :open="drawerOpen" :tab="drawerTab" :width="drawerWidth" :min-width="drawerBounds.min" :max-width="drawerBounds.max" @update:width="setDrawerWidth" @resizing="onDrawerResizing" :active-project-id="projectId" :real-run-id="realSession?.runId ?? ''" :refresh-key="realSession?.status.value" :suppressed="settingsOpen || projectDialogOpen || !!editProject || sidebarModalOpen || slashHelpOpen || !!handoffDialog"
       @close="drawerOpen = false" @update:tab="drawerTab = $event" @project-change="onProjectChange" @create-project="openCreateProject"
     />
-    <SelectionActions :scope="timeline" :enabled="!settingsOpen&&!projectDialogOpen&&!overlayKind" @quote="quoteSelection" @new-task="askSelection"/>
+    <SelectionActions :scope="timeline" :enabled="!settingsOpen&&!projectDialogOpen&&!handoffDialog&&!overlayKind" @quote="quoteSelection" @new-task="askSelection"/>
     <CreateProjectDialog v-if="projectDialogOpen" @close="projectDialogOpen=false" @created="onProjectCreated" />
     <EditProjectDialog v-if="editProject" :project="editProject" @close="editProject=undefined" @saved="onProjectEdited" @deleted="onProjectEdited" />
     <SlashHelpDialog v-if="slashHelpOpen" :commands="appSlashCommands" :initial-query="slashHelpQuery" @close="slashHelpOpen=false" />

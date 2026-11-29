@@ -105,35 +105,45 @@ export class RealRunSession {
   }catch(error){if(!this.disposed)this.loadError.value=error instanceof Error?error.message:'完整对话加载失败';}
  }
  private async reconnectLoop():Promise<void>{let retries=0;
-  while(!this.disposed){this.abort=new AbortController();try{await this.pump(this.abort.signal);if(!this.isActive.value&&this.status.value!=='loading')return;throw new Error('事件连接中断');}
+  while(!this.disposed){this.abort=new AbortController();try{await this.pump(this.abort.signal,()=>retries=0);if(!this.isActive.value&&this.status.value!=='loading')return;throw new Error('事件连接中断');}
    catch(error){this.connected.value=false;if(this.disposed)return;if(error instanceof Error&&error.message==='SSE 401'){this.loadError.value='登录已过期，请刷新页面';return;}
     retries++;
     if(retries>=8){
      // 8次自动重试后停止自动重连，但循环保持可唤醒：用户点“重试加载对话”（retryHistory）
      // 即重置计数并恢复事件流，而不是永久断流只能刷新页面
-     this.loadError.value='事件连接失败，请点击“重试加载对话”恢复';
-     await new Promise<void>(resolve=>{this.wakeRetry=resolve;});
+     this.loadError.value='事件连接失败，请点击「重试加载」恢复';
+     await new Promise<void>(resolve=>{this.wakeRetry=()=>{this.wakeRetry=undefined;resolve();};});
      if(this.disposed)return;retries=0;this.loadError.value='';
     }else{
      // 指数退避500ms→8s封顶，等半抖动：弱网下多页面/多run的重连不再同步惊群
      const cap=Math.min(8000,500*2**retries);
-     await new Promise<void>(resolve=>{this.wakeRetry=resolve;this.retryTimer=setTimeout(resolve,Math.round(cap/2+Math.random()*cap/2));});
+     await new Promise<void>(resolve=>{const finish=()=>{if(this.retryTimer){clearTimeout(this.retryTimer);this.retryTimer=undefined;}this.wakeRetry=undefined;resolve();};this.wakeRetry=finish;this.retryTimer=setTimeout(finish,Math.round(cap/2+Math.random()*cap/2));});
      if(this.disposed)return;
     }
     if(!this.disposed)await this.refreshConversation();
    }
   }
  }
- private async pump(signal:AbortSignal):Promise<void>{
+ private async pump(signal:AbortSignal,onHealthy?:()=>void):Promise<void>{
   const response=await fetch(`/api/v1/runs/${this.runId}/events/stream?after=${this.lastSeq}`,{signal,headers:{Accept:'text/event-stream'}});
   if(!response.ok||!response.body)throw new Error(`SSE ${response.status}`);
-  if(this.disposed)return;this.connected.value=true;const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';
+  if(this.disposed)return;this.connected.value=true;const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',healthy=false;
+  const markHealthy=()=>{if(!healthy){healthy=true;onHealthy?.();}};
   // 弱网watchdog：高丢包下TCP可能静默死亡（半开连接），reader.read()会挂到分钟级内核超时。
   // 服务端空闲15s发注释帧心跳；30s无任何字节即视为断流，主动abort交给reconnectLoop游标续传。
   this.lastByteAt=Date.now();
   const watchdog=setInterval(()=>{if(Date.now()-this.lastByteAt>30000)this.abort?.abort();},5000);
   try{for(;;){const {done,value}=await reader.read();if(done)break;this.lastByteAt=Date.now();buffer+=decoder.decode(value,{stream:true});let match:RegExpExecArray|null;
-   while((match=/\r?\n\r?\n/.exec(buffer))){const frame=buffer.slice(0,match.index);buffer=buffer.slice(match.index+match[0].length);const data=frame.split(/\r?\n/).filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trimStart()).join('\n');if(!data)continue;let parsed:Frame;try{parsed=JSON.parse(data);}catch{continue;}this.handleFrame(parsed);}
+   while((match=/\r?\n\r?\n/.exec(buffer))){
+    const frame=buffer.slice(0,match.index);buffer=buffer.slice(match.index+match[0].length);
+    const lines=frame.split(/\r?\n/),data=lines.filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trimStart()).join('\n');
+    if(!data){if(lines.includes(': ping'))markHealthy();continue;}
+    let parsed:Frame;try{parsed=JSON.parse(data);}catch{continue;}
+    if(!parsed||typeof parsed!=='object')continue;
+    // The opening snapshot and repeated run status can arrive on every short-lived connection.
+    if((parsed.event&&parsed.event.seq>this.lastSeq)||(parsed.type==='run'&&parsed.run&&parsed.run.status!==this.status.value))markHealthy();
+    this.handleFrame(parsed);
+   }
   }}finally{clearInterval(watchdog);reader.releaseLock();this.connected.value=false;}
  }
  private handleFrame(frame:Frame):void{

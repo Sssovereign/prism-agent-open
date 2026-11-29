@@ -2,7 +2,7 @@
 import{ref,watch,onBeforeUnmount,onMounted}from'vue';import{v1}from'../api';
 const props=defineProps<{runId:string}>(),emit=defineEmits<{(e:'close'):void;(e:'locate',payload:{id:string;runId:string}):void}>();
 const query=ref(''),input=ref<HTMLInputElement>(),matches=ref<Array<{id:string;runId:string;text:string;authorType:string}>>([]),index=ref(0),busy=ref(false),error=ref(''),truncated=ref(false);let timer:ReturnType<typeof setTimeout>,controller:AbortController|undefined;
-watch([query,()=>props.runId],()=>{clearTimeout(timer);controller?.abort();matches.value=[];if(!query.value.trim())return;timer=setTimeout(load,160);});
+watch([query,()=>props.runId],()=>{clearTimeout(timer);controller?.abort();busy.value=false;error.value='';matches.value=[];if(!query.value.trim())return;timer=setTimeout(load,160);});
 async function load(){const c=new AbortController();controller=c;busy.value=true;error.value='';try{const data=await v1<{matches:typeof matches.value;truncated:boolean}>(`/api/v1/runs/${props.runId}/find?q=${encodeURIComponent(query.value)}`,{signal:c.signal});if(c.signal.aborted)return;matches.value=data.matches;truncated.value=data.truncated;index.value=0;}catch(e){if(!c.signal.aborted)error.value=String(e);}finally{if(!c.signal.aborted)busy.value=false;}}
 function go(delta:number){if(!matches.value.length)return;index.value=(index.value+delta+matches.value.length)%matches.value.length;emit('locate',matches.value[index.value]!);}
 onMounted(()=>input.value?.focus());onBeforeUnmount(()=>{clearTimeout(timer);controller?.abort();});

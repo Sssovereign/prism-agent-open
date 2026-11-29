@@ -20,13 +20,17 @@ export class Db {
   tx<T>(fn: (tx: Tx) => T): T {
     if (this.inTx) throw new Error('NESTED_TRANSACTION');
     this.inTx = true;
-    this.db.exec('BEGIN IMMEDIATE');
+    let began = false;
     try {
+      this.db.exec('BEGIN IMMEDIATE');
+      began = true;
       const result = fn(this.db);
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      if (began) {
+        try { this.db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ }
+      }
       throw error;
     } finally {
       this.inTx = false;
