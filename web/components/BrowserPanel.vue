@@ -100,11 +100,12 @@ async function runCommand(method: 'navigate' | 'back', args: Record<string, unkn
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ method, args }),
     });
+    if (disposed) return;
     page.value = { url: panel.url, title: panel.title };
-    urlDraft.value = panel.url ?? '';
+    if (document.activeElement !== urlInput.value) urlDraft.value = panel.url ?? '';
   } catch (error) {
-    navError.value = error instanceof Error ? error.message : '浏览器命令执行失败';
-  } finally { navigating.value = false; }
+    if (!disposed) navError.value = error instanceof Error ? error.message : '浏览器命令执行失败';
+  } finally { if (!disposed) navigating.value = false; }
 }
 
 function submitNavigate() {

@@ -67,7 +67,9 @@ export class ReasoningProjection {
     block.snapshot.text+=value.slice(0,Math.max(0,remaining));
     block.snapshot.truncated ||= value.length>remaining;
     block.dirty=true;
-    if(Date.now()-this.lastFlush>=REASONING_FLUSH_MS)this.flush(false);
+    if(Date.now()-this.lastFlush>=REASONING_FLUSH_MS){
+      try {this.flush(false);}catch(error){this.failure=error;this.onError();}
+    }
     else if(!this.timer){
       this.timer=setTimeout(()=>{
         this.timer=undefined;
@@ -101,6 +103,11 @@ export class ReasoningProjection {
           revision:s.revision+1,text:s.text,state:s.state,source:s.source,truncated:s.truncated};
         tx.prepare(`INSERT INTO run_events(run_id,seq,event_id,attempt_id,producer_seq,visibility,type,occurred_at,payload_json) VALUES (?,?,?,?,NULL,'owner',?,?,?)`)
           .run(runId,++seq,randomUUID(),attemptId,final?'reasoning.completed':'reasoning.updated',now,JSON.stringify(payload));
+      }
+      // 研究模式（辩论/评审）UI 不展示中间思考流；阶段思考落盘 reasoning.completed 后清理同 attempt 的 reasoning.updated，防止 SQLite O(N^2) 膨胀。
+      if(final){
+        const row=tx.prepare('SELECT mode FROM runs WHERE id=?').get(runId) as {mode?:string}|undefined;
+        if(row&&row.mode!=='ordinary')tx.prepare("DELETE FROM run_events WHERE run_id=? AND attempt_id=? AND type='reasoning.updated'").run(runId,attemptId);
       }
       tx.prepare('UPDATE runs SET updated_at=? WHERE id=?').run(now,runId);
     });

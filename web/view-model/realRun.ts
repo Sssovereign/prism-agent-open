@@ -66,13 +66,15 @@ export class RealRunSession {
  private lastSeq=0;private before:string|null=null;private disposed=false;private abort?:AbortController;private lastByteAt=0;
  private usageTimer?:ReturnType<typeof setInterval>;private retryTimer?:ReturnType<typeof setTimeout>;private wakeRetry?:()=>void;
  private liveRevision=0;private snapshotGeneration=0;private approvalGeneration=0;private usageGeneration=0;
- private pendingDetails=new Map<string,Promise<void>>();private started=false;
+ private pendingDetails=new Map<string,Promise<void>>();private detailGeneration=new Map<string,number>();private started=false;
  private generationSamples:Array<{at:number;length:number}>=[];private generationMessage='';private rateTimer?:ReturnType<typeof setInterval>;
  constructor(runId:string){this.runId=runId;}
  async start():Promise<void>{
   if(this.started||this.disposed)return;this.started=true;
-  // Live is subscribed concurrently. Complete snapshots union with all received seqs, never replace the tail.
- void this.reconnectLoop();await this.refreshConversation();if(this.disposed)return;
+  // 先拿完整会话快照推进 lastSeq，避免打开已终态辩论/历史会话时从 after=0 全量重放 SSE 流。
+  // 非终态（含 waiting_input / needs_reconciliation）必须建立 SSE，否则停止/恢复后 UI 无法收到终态推送。
+  await this.refreshConversation();if(this.disposed)return;
+  if(!['succeeded','failed','cancelled'].includes(this.status.value)||this.lastSeq===0)void this.reconnectLoop();
   // node测试无DOM：网络感知监听仅在浏览器环境挂载
   if(typeof window!=='undefined'){window.addEventListener('online',this.onOnline);window.addEventListener('offline',this.onOffline);}
  void this.refreshUsage();void this.refreshApproval();void this.refreshTodos();void this.refreshQuestions();
@@ -97,7 +99,7 @@ export class RealRunSession {
    for(const incoming of data.runs){const existing=map.get(incoming.id);const merged={...incoming,events:mergeEvents(existing?.events??[],incoming.events)};
     if(existing){merged.messages=[...new Map([...existing.messages,...incoming.messages].map(m=>[m.id,m])).values()].sort((a,b)=>a.seq-b.seq);if(incoming.id===this.runId&&revision!==this.liveRevision){merged.status=existing.status;merged.stopReason=existing.stopReason;merged.userQuestions=existing.userQuestions??incoming.userQuestions;}}
     map.set(incoming.id,merged);
-    if(incoming.id===this.runId){this.lastSeq=Math.max(this.lastSeq,incoming.throughSeq);if(revision===this.liveRevision){this.status.value=merged.status;this.stopReason.value=merged.stopReason??null;this.failure.value=failureOfRun(merged);}}
+    if(incoming.id===this.runId){this.lastSeq=Math.max(this.lastSeq,incoming.throughSeq);if(revision===this.liveRevision){this.status.value=merged.status;this.stopReason.value=merged.stopReason??null;this.failure.value=failureOfRun(merged);if(!activeStatus(merged.status))this.retryNotice.value=null;}}
    }
    this.runs.value=[...map.values()].sort((a,b)=>a.createdAt.localeCompare(b.createdAt)||a.id.localeCompare(b.id));
    if(before||this.before===null){this.before=data.before;this.hasOlderMessages.value=data.hasOlder;}
@@ -148,7 +150,7 @@ export class RealRunSession {
  }
  private handleFrame(frame:Frame):void{
   if(this.disposed)return;
-  if(frame.run){this.liveRevision++;this.status.value=frame.run.status;this.stopReason.value=frame.run.stopReason??null;const run=this.ensureRun();run.status=frame.run.status;run.stopReason=this.stopReason.value;if(frame.run.status==='running')this.failure.value=null;}
+  if(frame.run){this.liveRevision++;this.status.value=frame.run.status;this.stopReason.value=frame.run.stopReason??null;const run=this.ensureRun();run.status=frame.run.status;run.stopReason=this.stopReason.value;if(frame.run.status==='running')this.failure.value=null;if(!activeStatus(frame.run.status))this.retryNotice.value=null;}
   if(frame.event){const event=frame.event;const run=this.ensureRun();if(run.events.some(e=>e.seq===event.seq))return;
    this.liveRevision++;run.events=mergeEvents(run.events,[{...event,runId:this.runId}]);this.lastSeq=Math.max(this.lastSeq,event.seq);
    if(event.type==='message.delta'){
@@ -164,14 +166,14 @@ export class RealRunSession {
    if(event.type==='run.retry_finished'||event.type==='run.retried')this.retryNotice.value=null;
    if(['run.created','run.started','run.resumed'].includes(event.type))this.failure.value=null;
    if(['message.accepted','message.accepted_applied','message.applied','steer.applied','message.consumed'].includes(event.type))void this.refreshConversation();
-   if(event.type==='tool.completed'){delete this.details.value[String(event.payload.invocationId)];void this.refreshConversation();}
+   if(event.type==='tool.completed'){const id=String(event.payload.invocationId);this.detailGeneration.set(id,(this.detailGeneration.get(id)??0)+1);this.pendingDetails.delete(id);delete this.details.value[id];void this.refreshConversation();}
    if(event.type==='todo.updated')void this.refreshTodos();
    if(event.type==='subagent.message')this.subagentRevision.value++;
    if(event.type==='browser.activity')this.browserActivityRevision.value++;
    if(event.type.startsWith('question.'))void this.refreshQuestions();
    if(['tool.awaiting_approval','approval.decided'].includes(event.type))void this.refreshApproval();
   }
-  if(frame.type==='end'){void this.refreshConversation();void this.refreshUsage();void this.refreshApproval();void this.refreshQuestions();}
+  if(frame.type==='end'){this.retryNotice.value=null;void this.refreshConversation();void this.refreshUsage();void this.refreshApproval();void this.refreshQuestions();}
  }
  private updateCharRate():void{
   this.generationSamples=this.generationSamples.filter(s=>Date.now()-s.at<=2000);const first=this.generationSamples[0],last=this.generationSamples.at(-1);
@@ -191,14 +193,16 @@ export class RealRunSession {
  async loadToolResult(invocationId:string):Promise<void>{
   if(this.details.value[invocationId]?.resultLoaded)return;
   const pending=this.pendingDetails.get(invocationId);if(pending)return pending;
-  const work=(async()=>{const result=await v1<{preview:string;truncated:boolean;diff?:{changeRecordId:string;path:string;operation:string;addedLines:number;removedLines:number}}>(`/api/v1/runs/${this.runId}/tools/${encodeURIComponent(invocationId)}`);if(this.disposed)return;const item=this.tools.value.find(t=>t.invocationId===invocationId);this.details.value[invocationId]={resultPreview:result.preview,resultTruncated:result.truncated,resultLoaded:!!item&&!['running','awaiting_approval'].includes(item.state),diff:result.diff};})();
-  this.pendingDetails.set(invocationId,work);try{await work;}finally{this.pendingDetails.delete(invocationId);}
+  const gen=this.detailGeneration.get(invocationId)??0;
+  const work=(async()=>{const result=await v1<{preview:string;truncated:boolean;diff?:{changeRecordId:string;path:string;operation:string;addedLines:number;removedLines:number}}>(`/api/v1/runs/${this.runId}/tools/${encodeURIComponent(invocationId)}`);if(this.disposed)return;if((this.detailGeneration.get(invocationId)??0)!==gen)return;const item=this.tools.value.find(t=>t.invocationId===invocationId);this.details.value[invocationId]={resultPreview:result.preview,resultTruncated:result.truncated,resultLoaded:!!item&&!['running','awaiting_approval'].includes(item.state),diff:result.diff};})();
+  this.pendingDetails.set(invocationId,work);try{await work;}finally{if(this.pendingDetails.get(invocationId)===work)this.pendingDetails.delete(invocationId);}
+  if(!this.disposed&&(this.detailGeneration.get(invocationId)??0)!==gen&&!this.details.value[invocationId]?.resultLoaded)return this.loadToolResult(invocationId);
  }
  async loadEarlier():Promise<void>{if(!this.before||!this.hasOlderMessages.value||this.loadingEarlier.value)return;this.loadingEarlier.value=true;try{await this.refreshConversation(this.before);}finally{this.loadingEarlier.value=false;}}
  async retryHistory():Promise<void>{this.wakeRetry?.();await this.refreshConversation();}
  async steer(text:string,clientMessageId:string=crypto.randomUUID(),attachmentIds:string[]=[]):Promise<{accepted:boolean;messageId?:string;clientMessageId?:string}>{this.busy.value=true;try{
   const result=await v1<{messageId:string;duplicate?:boolean}>(`/api/v1/runs/${this.runId}/steer`,{method:'POST',body:JSON.stringify({text,clientMessageId,attachmentIds:attachmentIds.length?attachmentIds:undefined})});await this.refreshConversation();return {accepted:true,messageId:result.messageId,clientMessageId};
  }finally{this.busy.value=false;}}
- async cancel():Promise<void>{this.busy.value=true;try{await v1(`/api/v1/runs/${this.runId}/cancel`,{method:'POST'});}finally{this.busy.value=false;}}
+ async cancel():Promise<void>{this.busy.value=true;try{await v1(`/api/v1/runs/${this.runId}/cancel`,{method:'POST'});if(!this.connected.value)await this.refreshConversation();}finally{this.busy.value=false;}}
  async decideApproval(decision:'approved'|'rejected'):Promise<void>{const approval=this.approval.value;if(!approval)return;this.busy.value=true;try{await v1(`/api/v1/runs/${this.runId}/approvals/decision`,{method:'POST',body:JSON.stringify({approvalId:approval.approvalId,decision})});await this.refreshApproval();}finally{this.busy.value=false;}}
 }

@@ -18,7 +18,7 @@ import { resolveVisionSupport } from './modelCatalog.js';
 import { TicketRegistry } from './tickets.js';
 import { ModelRequestRegistry, LIMITS, type RequestKind } from './modelRequests.js';
 import type { ModelGatewayServer, FrozenModelBinding } from './gatewayServer.js';
-import { ChannelEndpoint, encodeFrame, type Frame, type FrameError } from './protocol.js';
+import { ChannelEndpoint, MAX_FRAME_BYTES, encodeFrame, type Frame, type FrameError } from './protocol.js';
 import { TOOL_SPECS, toolSpec, toolReadFile, toolReadImage, toolListDir, toolGrep, brokerWrite, toolWriteArtifact, toolReadArtifact, type ToolSpec } from './toolExec.js';
 import { fetchUrlText } from './webTools.js';
 import { executeBrowserTool, type DesktopBrowserHost } from './desktopBrowser.js';
@@ -102,6 +102,8 @@ const CURRENT_POLICY_VERSION = 'policy-v2-host-filesystem';
 
 interface ActiveRun {
     cleanupFailed?: boolean;
+    exited?: boolean;
+    cleanupTimers?: Array<ReturnType<typeof setTimeout>>;
     compactQueued?: boolean;
     compactionPreflight?: {id:string;manifest:Record<string,unknown>;sourceSeq:number};
     approvalMode:ApprovalMode;
@@ -616,6 +618,12 @@ export class Supervisor {
         let acc = '';
         proc.stdout?.on('data', (chunk: Buffer) => {
             acc += stdoutDecoder.write(chunk);
+            if (Buffer.byteLength(acc, 'utf8') > MAX_FRAME_BYTES) {
+                acc = '';
+                this.emit(runId, 'runner.protocol_violation', { code: 'FRAME_TOO_LARGE', message: 'runner输出行超过单帧大小上限' }, 'audit', attemptId);
+                this.cleanupProcessGroup(active, 'SIGTERM');
+                return;
+            }
             for (;;) {
                 const idx = acc.indexOf('\n');
                 if (idx === -1) break;
@@ -1339,7 +1347,7 @@ export class Supervisor {
             this.opts.tickets.revoke(active.attemptId);
             respond(true,{ok:true,...result});
             active.execChannel?.notify('shutdown',{});
-            setTimeout(()=>this.cleanupProcessGroup(active,'SIGTERM'),3000).unref?.();
+            this.scheduleCleanup(active, 'SIGTERM', 3_000);
             return;
         }
         if(active.memoryScope) {respond(false,undefined,{code:'REQUEST_IN_PROGRESS',message:'记忆辅助流程尚未结束'});return;}
@@ -1390,10 +1398,11 @@ export class Supervisor {
             this.emit(active.runId, 'message.completed', { role: 'agent', messageId:finalMessageId, content:summary, summary: summary.slice(0, 100), artifactIds, sourceAssistantMessageId:payload.sourceAssistantMessageId }, 'public', active.attemptId);
             this.emit(active.runId, 'run.succeeded', {}, 'public');
             active.status = 'finalizing';
+            this.opts.tickets.revoke(active.attemptId);
             respond(true, { ok: true });
             // 优雅关闭runner
             active.execChannel?.notify('shutdown', {});
-            setTimeout(() => this.cleanupProcessGroup(active, 'SIGTERM'), 3_000).unref?.();
+            this.scheduleCleanup(active, 'SIGTERM', 3_000);
         }
         catch (error) {
             if (error instanceof ApiError) respond(false, undefined, { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) });
@@ -1507,7 +1516,18 @@ export class Supervisor {
         return true;
     }
 
+    private scheduleCleanup(active: ActiveRun, signal: NodeJS.Signals, delayMs: number): void {
+        if (active.exited) return;
+        const timer = setTimeout(() => {
+            if (active.cleanupTimers) active.cleanupTimers = active.cleanupTimers.filter(t => t !== timer);
+            this.cleanupProcessGroup(active, signal);
+        }, delayMs);
+        timer.unref?.();
+        (active.cleanupTimers ??= []).push(timer);
+    }
+
     private cleanupProcessGroup(active: ActiveRun, signal: NodeJS.Signals): void {
+        if (active.exited) return;
         const pid = active.proc?.pid;
         if (!pid) return;
         if (!terminateProcessTree(pid, signal)) {
@@ -1515,16 +1535,23 @@ export class Supervisor {
             this.emit(active.runId, 'runner.cleanup_failed', { pid, signal, message: '进程树清理未确认，请核对残留进程与副作用' }, 'audit', active.attemptId);
         }
         if (signal === 'SIGTERM' && process.platform !== 'win32') {
-            setTimeout(() => { terminateProcessTree(pid, 'SIGKILL'); }, 5_000).unref?.();
+            this.scheduleCleanup(active, 'SIGKILL', 5_000);
         }
         // SIGKILL升格时runner的退出钩子无法执行：按登记文件清扫其bash孙进程组（身份核对防误杀）。
         if (signal === 'SIGKILL') this.sweepRunnerGroups(active.attemptId, active.runId, 'runner_sigkill_escalation');
     }
 
     private onRunnerExit(active: ActiveRun, code: number | null, signal: string | null, stderrTail: string): void {
+        active.exited = true;
+        active.proc = null;
+        if (active.cleanupTimers) {
+            for (const timer of active.cleanupTimers) clearTimeout(timer);
+            active.cleanupTimers = [];
+        }
         const runId = active.runId;
         const current = this.active.get(runId);
         this.memoryLifecycle.cancel(active.attemptId);
+        this.opts.tickets.revoke(active.attemptId);
         if (current === active) {
             this.userQuestions.cancelRun(runId, 'RUNNER_EXITED');
             this.active.delete(runId);
@@ -1660,8 +1687,11 @@ export class Supervisor {
                 && (input.configId === undefined || active.binding.configId === input.configId);
             if (!match) continue;
             const run = this.db.db.prepare('SELECT status FROM runs WHERE id=?').get(active.runId) as { status: string };
-            if (run.status !== 'running') continue;
+            if (!['running', 'waiting_approval'].includes(run.status)) continue;
             this.memoryLifecycle.cancel(active.attemptId);active.memoryScope=undefined;
+            active.pendingApproval = null;
+            if (active.cancelTimer) { clearTimeout(active.cancelTimer); active.cancelTimer = null; }
+            this.bindingByAttempt.delete(active.attemptId);
             this.userQuestions.cancelRun(active.runId, 'CREDENTIAL_REQUIRED');
             const now = new Date().toISOString();
             this.opts.registry.cancelInflight(active.attemptId);

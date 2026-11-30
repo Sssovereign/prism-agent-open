@@ -30,6 +30,7 @@ import {
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { ChannelEndpoint, type Frame, type FrameError } from './protocol.js';
 import { TOOL_SPECS } from './toolExec.js';
+import { FileFreshnessTracker } from './fileFreshness.js';
 import { MEMORY_SELECTOR_PROMPT, MEMORY_EXTRACTION_PROMPT, selectedMemories } from './memoryPrompts.js';
 import type { MemoryExtractionContext } from '../../contracts/memory.js';
 import { ASK_USER_QUESTION } from '../../contracts/userQuestions.js';
@@ -428,6 +429,19 @@ async function main(): Promise<void> {
     // F04回放透传：监督器回放旧结果时带replayed标注，模型须知道这是既有记录而非新执行。
     // 工具定义唯一来源=TOOL_SPECS（研究不复制read_file/read_image/list_dir/grep_files定义）；
     // 研究分支=视图内研究工具（research_read等）+创建时冻结的普通只读工具（researchToolPolicy）。
+    // 运行中已读文件变更跟踪：启动先登记注入的 AGENTS.md；后续随 read_file/write_file/delete_file 维护，
+    // 每轮模型请求前经 Pi `context` 钩子核对磁盘现状，外部或 bash 修改后注入重读提醒。
+    const fileFreshness = new FileFreshnessTracker(boot.grant.canonicalRoot);
+    if (boot.projectRules?.content && boot.projectRules.hash) {
+        await fileFreshness.track('AGENTS.md', boot.projectRules.hash, { displayPath: 'AGENTS.md', kind: 'project_rules' });
+    }
+    const isFileNotFoundError = (error: unknown): boolean => {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === 'NOT_FOUND' || code === 'ENOENT') return true;
+        const message = error instanceof Error ? error.message : String(error ?? '');
+        return /\bENOENT\b/.test(message);
+    };
+
     const researchOrdinaryTools = boot.researchToolPolicy?.ordinaryTools ?? [];
     const toolResultText = (payload: { result?: unknown; replayed?: boolean } | undefined): string => {
         const text = JSON.stringify(payload?.result ?? {});
@@ -446,9 +460,32 @@ async function main(): Promise<void> {
         parameters: spec.parameters as never,
         executionMode: 'sequential',
         execute: async (_toolCallId, params) => {
-            const frame = await agentChannel.request('tool_proposed', { toolName: spec.name, args: params }, spec.name === ASK_USER_QUESTION ? 0 : REQUEST_TIMEOUT_MS);
+            const argPath = typeof (params as { path?: unknown } | undefined)?.path === 'string'
+                ? (params as { path: string }).path : '';
+            let frame: Frame;
+            try {
+                frame = await agentChannel.request('tool_proposed', { toolName: spec.name, args: params }, spec.name === ASK_USER_QUESTION ? 0 : REQUEST_TIMEOUT_MS);
+            } catch (error) {
+                if (spec.name === 'read_file' && argPath && isFileNotFoundError(error)) {
+                    fileFreshness.untrack(argPath);
+                }
+                throw error;
+            }
             const payload = frame.payload as { result?: unknown; replayed?: boolean } | undefined;
-            if (spec.name === 'write_artifact') {
+            if (spec.name === 'read_file') {
+                const result = payload?.result as { path?: string; hash?: string } | undefined;
+                if (result?.hash && (argPath || result.path)) {
+                    await fileFreshness.track(argPath || result.path!, result.hash, { displayPath: result.path || argPath });
+                }
+            } else if (spec.name === 'write_file') {
+                const result = payload?.result as { path?: string; afterHash?: string } | undefined;
+                if (result?.afterHash && (argPath || result.path)) {
+                    await fileFreshness.track(argPath || result.path!, result.afterHash, { displayPath: result.path || argPath });
+                }
+            } else if (spec.name === 'delete_file') {
+                const result = payload?.result as { path?: string } | undefined;
+                if (argPath || result?.path) fileFreshness.untrack(argPath || result!.path!);
+            } else if (spec.name === 'write_artifact') {
                 const result = payload?.result as { artifactId?: string } | undefined;
                 if (result?.artifactId) artifactIds.push(result.artifactId);
             }
@@ -541,6 +578,33 @@ async function main(): Promise<void> {
                         ].join('\n\n');
                     });
                 }
+                let lastStaleSignature = '';
+                pi.on('context', async event => {
+                    try {
+                        const stale = await fileFreshness.checkStale();
+                        if (!stale.length) {
+                            lastStaleSignature = '';
+                            return undefined;
+                        }
+                        const sig = fileFreshness.staleSignature(stale);
+                        if (sig !== lastStaleSignature) {
+                            lastStaleSignature = sig;
+                            emitEvent('context.files_changed', {
+                                files: stale.map(item => ({ path: item.displayPath, status: item.status, kind: item.kind })),
+                            }, 'audit');
+                        }
+                        const reminder = fileFreshness.formatReminder(stale);
+                        if (!reminder) return undefined;
+                        return {
+                            messages: [
+                                ...event.messages,
+                                { role: 'user', content: reminder, timestamp: Date.now() },
+                            ],
+                        };
+                    } catch {
+                        return undefined;
+                    }
+                });
                 pi.on('session_before_compact', (event: SessionBeforeCompactEvent) => runPrismCompaction(event, model));
                 pi.on('session_compact', async event => {
                     const details=event.compactionEntry.details as {checkpointId?:string}|undefined;

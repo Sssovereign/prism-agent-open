@@ -51,11 +51,12 @@ export class ModelGateway {
         const response = await this.transport(config.baseUrl)(`${config.baseUrl}${config.protocol === 'anthropic-messages' ? '/v1/models' : '/models'}`, { headers: config.protocol === 'anthropic-messages' ? { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' } : { Authorization: `Bearer ${apiKey}` }, signal });
         if (!response.ok)
             throw new ApiError('MODEL_UNAVAILABLE', '接口未提供可用模型列表，可继续手动添加模型 ID');
-        const data = await response.json() as {
-            data?: Array<{
-                id?: unknown;
-            }>;
-        };
+        let data: { data?: Array<{ id?: unknown }> };
+        try {
+            data = await response.json() as { data?: Array<{ id?: unknown }> };
+        } catch {
+            throw new ApiError('MODEL_UNAVAILABLE', '接口返回格式不兼容，可继续手动添加模型 ID');
+        }
         if (!Array.isArray(data.data))
             throw new ApiError('MODEL_UNAVAILABLE', '接口返回格式不兼容，可继续手动添加模型 ID');
         return { models: [...new Set(data.data.map(m => m.id).filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200 && !id.includes(apiKey)))].slice(0, 100) };

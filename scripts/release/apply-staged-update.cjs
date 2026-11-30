@@ -4,7 +4,7 @@ const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypt
 const {fork}=require('node:child_process');
 const {DatabaseSync}=require('node:sqlite');
 const {PrismUpdater}=require('../../desktop/updates/updater.cjs');
-const arg=name=>process.argv[process.argv.indexOf(name)+1],flag=name=>process.argv.includes(name);
+const arg=name=>{const i=process.argv.indexOf(name);return i>=0?process.argv[i+1]:undefined;},flag=name=>process.argv.includes(name);
 const data=path.resolve(arg('--data')),bundled=path.resolve(arg('--bundled')),node=path.resolve(arg('--node')),out=path.resolve(arg('--out'));
 const info=JSON.parse(fs.readFileSync(arg('--host-info'))),id=arg('--release-id'),phase=arg('--phase');
 const local=process.argv.includes('--local-feed');
@@ -23,7 +23,7 @@ function fingerprint(db){const result={};for(const {name} of db.prepare("SELECT 
  const rows=statement.all().map(row=>JSON.stringify(row,(_k,v)=>typeof v==='bigint'?String(v):v)).sort();result[name]={rows:rows.length,sha256:digest(rows.join('\n'))};
 }return result;}
 let child,lock,activationOwned=false,confirmed=false;
-async function stop(){if(!child||child.exitCode!==null)return;await new Promise(resolve=>{const timer=setTimeout(()=>{child.kill('SIGKILL');resolve();},20000);child.once('exit',()=>{clearTimeout(timer);resolve();});if(child.connected)child.send({type:'shutdown'});else child.kill();});}
+async function stop(){if(!child||child.exitCode!==null||child.signalCode!==null)return;await new Promise(resolve=>{const timer=setTimeout(()=>{child.kill('SIGKILL');resolve();},20000);child.once('exit',()=>{clearTimeout(timer);resolve();});if(child.connected)child.send({type:'shutdown'});else child.kill();});}
 (async()=>{try{
  if(phase==='idle'){
   const db=new DatabaseSync(path.join(data,'workbench.sqlite'),{readOnly:true});const result=idle(db);db.close();console.log(JSON.stringify(result));if(!result.idle)process.exitCode=3;return;

@@ -181,7 +181,7 @@ export function createRemoteMcpConnection(serverId: string, rawUrl: string, head
         close(reason: string): void {
             if (closing) return;
             closing = true;
-            noteError(reason);
+            lastError = reason;
         },
         alive(): boolean { return !closing; },
         lastError(): string | null { return lastError; },

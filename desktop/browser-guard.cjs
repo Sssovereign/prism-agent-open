@@ -23,7 +23,17 @@ function publicAddress(ip) {
     const family = isIP(ip);
     return family === 4 ? !denied.check(ip, 'ipv4') : family === 6 && globalV6.check(ip, 'ipv6') && !denied.check(ip, 'ipv6');
 }
-function isFakeIp(ip) { return /^198\.(18|19)\./.test(ip); }
+const fakeIps = new BlockList();
+fakeIps.addSubnet('198.18.0.0', 15, 'ipv4');
+fakeIps.addSubnet('2001:2::', 48, 'ipv6');
+fakeIps.addSubnet('fc00::', 18, 'ipv6');
+function isFakeIp(ip) {
+    const family = isIP(ip);
+    return family === 4 ? fakeIps.check(ip, 'ipv4') : family === 6 && fakeIps.check(ip, 'ipv6');
+}
+function needsProxyDnsFallback(addresses) {
+    return addresses.length > 0 && addresses.some(a => isFakeIp(a.address)) && addresses.every(a => isFakeIp(a.address) || publicAddress(a.address));
+}
 
 const MAIN_FRAME_PROTOCOLS = new Set(['http:', 'https:']);
 const SUBRESOURCE_PROTOCOLS = new Set(['http:', 'https:', 'data:', 'blob:', 'about:']);
@@ -63,7 +73,7 @@ function dohLookup(host, timeoutMs = 6000) {
                 try {
                     const answers = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.Answer ?? [];
                     const ips = answers.filter(a => a.type === 1 || a.type === 28).map(a => ({ address: String(a.data ?? ''), family: a.type === 1 ? 4 : 6 }));
-                    ips.length ? resolve(ips) : reject(new Error('DNS_NO_ANSWER'));
+                    ips.length && ips.every(a => publicAddress(a.address)) ? resolve(ips) : reject(new Error('DNS_RESTRICTED'));
                 } catch (error) { reject(error); }
             });
         });
@@ -86,7 +96,7 @@ async function hostVerdict(host, { lookupFn = lookup, dohFn = dohLookup, now = D
     let verdict;
     try {
         let addresses = await lookupFn(host, { all: true, verbatim: true });
-        if (addresses.length && addresses.every(a => isFakeIp(a.address)))
+        if (needsProxyDnsFallback(addresses))
             addresses = await dohFn(host);
         verdict = verdictForAddresses(addresses);
     }
@@ -97,7 +107,8 @@ async function hostVerdict(host, { lookupFn = lookup, dohFn = dohLookup, now = D
         const firstKey = verdictCache.keys().next().value;
         if (firstKey !== undefined) verdictCache.delete(firstKey);
     }
-    verdictCache.set(host, { verdict, expires: now() + CACHE_TTL_MS });
+    const ttl = verdict.reason === 'DNS_VERIFY_FAILED' ? 3_000 : CACHE_TTL_MS;
+    verdictCache.set(host, { verdict, expires: now() + ttl });
     return verdict;
 }
 

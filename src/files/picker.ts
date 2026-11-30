@@ -105,7 +105,7 @@ export function claimGrant(db: Db, input: { ticketId: string; nonce: string; use
   try { root = canonicalDirectory(row.selected_path); } catch { return undefined; }
   const id = randomUUID();
   const ts = nowIso();
-  const excludes = (input.excludes ?? []).map(e => normalize(e));
+  const excludes = (input.excludes ?? []).map(e => normalize(e)).filter(Boolean);
   const grant: GrantRow = {
     id, project_id: input.projectId, canonical_root: root, access: input.access, revision: 1,
     selected_by: input.userId, revoked_at: null, excludes_json: JSON.stringify(excludes), created_at: ts, updated_at: ts, is_primary: 0,

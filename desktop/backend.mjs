@@ -3,6 +3,8 @@
 // 此前 ready 前零输出，慢盘或杀软首启卡在依赖加载时无法定位（2026-11-17 Windows 启动超时报告）。
 process.on('uncaughtException', error => { console.error(`[boot] 未捕获异常：${error?.stack ?? error}`); process.exit(1); });
 process.on('unhandledRejection', reason => { console.error(`[boot] 未处理的Promise拒绝：${reason?.stack ?? reason}`); process.exit(1); });
+let parentDisconnected = false;
+process.once('disconnect', () => { parentDisconnected = true; });
 console.error('[boot] 后端进程已启动');
 // 握手与依赖加载并行：公告/重发hello覆盖主进程启动繁忙期，结果落desktop.log可观测
 const directoryChooserPromise = import('../dist/src/files/directoryChooser.js').then(m => m.connectDesktopDirectoryChooser(process));
@@ -20,6 +22,7 @@ const directoryChooser = await directoryChooserPromise;
 console.error(`[picker] 目录选择通道握手${directoryChooser.available ? '成功' : '失败（点击选择时将自动重试）'}`);
 const desktopBrowser = await desktopBrowserPromise;
 console.error(`[browser] 内嵌浏览器能力${desktopBrowser.available ? '可用' : '不可用（纯Web模式或宿主未公告）'}`);
+if (parentDisconnected) { console.error('[boot] 启动期间宿主IPC已断开，中止装配'); process.exit(0); }
 const buildStart = Date.now();
 const workbench = await buildWorkbench(process.env.DEBATE_DATA_DIR, { recoverOnStart: false, directoryChooser, desktopBrowser });
 console.error(`[boot] 业务装配完成（${((Date.now() - buildStart) / 1000).toFixed(1)}s）`);

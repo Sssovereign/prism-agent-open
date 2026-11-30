@@ -2,9 +2,9 @@
 
 **棱镜**是一个本机优先的 Agent 工作台：既能像常规 Agent 一样执行任务，也能用结构化辩论与独立评审辅助决策。运行数据、账号与凭据全部保存在本机，模型调用走用户自己配置的凭据。
 
-- **当前版本 0.2.5-beta**（2026-11-30）：[macOS Apple Silicon](https://github.com/Sssovereign/prism-agent-open/releases/download/v0.2.5-beta/Prism-0.2.5-beta-mac-arm64.dmg) · [Windows x64](https://github.com/Sssovereign/prism-agent-open/releases/download/v0.2.5-beta/Prism-Setup-0.2.5-beta-win-x64.exe) · [发行说明](https://github.com/Sssovereign/prism-agent-open/releases/tag/v0.2.5-beta) · [全部版本](../../releases)
+- **当前版本 0.2.6-beta**（2026-11-30）：[macOS Apple Silicon](https://github.com/Sssovereign/prism-agent-open/releases/download/v0.2.6-beta/Prism-0.2.6-beta-mac-arm64.dmg) · [Windows x64](https://github.com/Sssovereign/prism-agent-open/releases/download/v0.2.6-beta/Prism-Setup-0.2.6-beta-win-x64.exe) · [发行说明](https://github.com/Sssovereign/prism-agent-open/releases/tag/v0.2.6-beta) · [全部版本](../../releases)
 - 源码与安装包自 0.2.2-beta 起在同一个仓发布；旧发行仓 `prism-agent-releases` 保留历史版本与 0.2.2 过渡附件
-- 本仓库 tag 即对应版本的源码快照（如 [v0.2.5-beta](../../tree/v0.2.5-beta)）；完整开发历史保留在私有仓库，图标采用可追溯的上游发布包
+- 本仓库 tag 即对应版本的源码快照（如 [v0.2.6-beta](../../tree/v0.2.6-beta)）；完整开发历史保留在私有仓库，图标采用可追溯的上游发布包
 
 ## 三种工作模式
 

@@ -207,13 +207,16 @@ export function buildProductApp(dataDir: string, options: { serveWeb?: boolean; 
   const webRoot = resolve('web-dist');
   if (options.serveWeb !== false && existsSync(webRoot)) app.register(staticFiles, { root: webRoot });
   app.addHook('onClose', async () => {
-    directoryChooser.close();
-    options.desktopBrowser?.close();
-    await supervisor.stop();
-    closeMcpConnectionsForDb(db);
-    await gatewayServer.close();
-    vault.dispose();
-    db.close();
+    const runCleanup = async (fn: () => void | Promise<void>) => {
+      try { await fn(); } catch { /* 隔离单项关闭异常，确保端口、凭据与数据库句柄可靠释放 */ }
+    };
+    await runCleanup(() => directoryChooser.close());
+    await runCleanup(() => options.desktopBrowser?.close());
+    await runCleanup(() => supervisor.stop());
+    await runCleanup(() => closeMcpConnectionsForDb(db));
+    await runCleanup(() => gatewayServer.close());
+    await runCleanup(() => vault.dispose());
+    await runCleanup(() => db.close());
   });
   return { app, db, supervisor, gatewayServer, updateBarrier };
 }

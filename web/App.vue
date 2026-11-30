@@ -239,7 +239,12 @@ const restoredResearch=ref<{runId:string;mode:'debate'|'jury';status:string;obje
 const researchRestoreOpen=ref(true);
 const handoffDialog=ref<{prefill:ResearchHandoffPrefill;sourceRunId:string}|null>(null);
 const researchHandoffDraft=ref<{sourceRunId:string;items:string[]}|null>(null);
-function continueConversation(){workMode.value='ordinary';void nextTick(()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus());}
+function continueConversation(){
+ if(realSession.value?.isActive.value)return;
+ researchRestoreOpen.value=false;
+ workMode.value='ordinary';
+ void nextTick(()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus());
+}
 function onHandoffConfirm(payload:{objectiveText:string;sourceRunId:string;items:string[]}){
  researchHandoffDraft.value={sourceRunId:payload.sourceRunId,items:payload.items};
  objective.value=objective.value.trim()?`${objective.value.trim()}\n\n${payload.objectiveText}`:payload.objectiveText;
@@ -427,7 +432,7 @@ function pushPromptHistory(text: string): void {
 }
 const realSession = shallowRef<RealRunSession | null>(null);
 watch([()=>realSession.value?.researchAnchor.value,workMode],([anchor,mode])=>{
- restoredResearch.value=anchor&&(anchor.mode==='debate'||anchor.mode==='jury')&&mode==='ordinary'
+ restoredResearch.value=anchor&&(anchor.mode==='debate'||anchor.mode==='jury')&&mode==='ordinary'&&!['created','running'].includes(anchor.status)
   ?{runId:anchor.runId,mode:anchor.mode,status:anchor.status,objective:anchor.objective}:null;
 });
 const realRunMeta = ref<Record<string, { objective: string; title?: string; conversationTitle?: string; conversationId: string; status: string; createdAt: string;approvalMode?:ApprovalMode }>>({});
@@ -583,31 +588,32 @@ function onProjectChange(payload: { id: string; name: string; grantId: string })
 const selectedId = computed(() => realSession.value?.runId);
 // 模型驱动浏览器时自动展开面板（对齐 ZCode：agent 命令开始即让用户全程可见）。
 // 只在用户正盯着本 run 且本应用在前台时展开；否则记 pending，切回本任务/回到本窗口时一次性补开——后台 run 不抢屏。
-const pendingBrowserActivity = ref(false);
+const pendingBrowserRunId = ref<string | null>(null);
 function openBrowserTab() {
   if (viewportWidth.value >= 1280 && (!drawerOpen.value || drawerTab.value !== 'browser')) animateShellChange();
   drawerTab.value = 'browser'; drawerOpen.value = true; sidebarOpen.value = false;
 }
 watch(() => realSession.value?.browserActivityRevision.value, rev => {
   if (!rev || !realSession.value) return;
-  const foreground = selectedId.value === realSession.value.runId;
+  const runId = realSession.value.runId;
+  const foreground = selectedId.value === runId;
   if (foreground && document.visibilityState === 'visible' && document.hasFocus()) {
-    pendingBrowserActivity.value = false;
+    pendingBrowserRunId.value = null;
     if (!(drawerOpen.value && drawerTab.value === 'browser')) openBrowserTab();
   } else if (foreground) {
-    pendingBrowserActivity.value = true;
+    pendingBrowserRunId.value = runId;
   }
 });
 watch(selectedId, id => {
-  if (id !== realSession.value?.runId || !pendingBrowserActivity.value) return;
-  pendingBrowserActivity.value = false;
+  if (!id || id !== pendingBrowserRunId.value) return;
+  pendingBrowserRunId.value = null;
   if (document.visibilityState === 'visible' && !(drawerOpen.value && drawerTab.value === 'browser')) openBrowserTab();
 });
 // 盲区兜底：活动到达时用户在别的应用窗口（记了 pending），回到本窗口时 selectedId 未变不会触发上面的 watch
 function reconcileBrowserActivity() {
-  if (document.visibilityState !== 'visible' || !pendingBrowserActivity.value) return;
-  if (selectedId.value !== realSession.value?.runId) return;
-  pendingBrowserActivity.value = false;
+  if (document.visibilityState !== 'visible' || !pendingBrowserRunId.value) return;
+  if (!selectedId.value || selectedId.value !== pendingBrowserRunId.value) return;
+  pendingBrowserRunId.value = null;
   if (!(drawerOpen.value && drawerTab.value === 'browser')) openBrowserTab();
 }
 document.addEventListener('visibilitychange', reconcileBrowserActivity);
@@ -638,29 +644,33 @@ async function refresh() {
   }
 }
 
+let openRunTicket = 0;
 async function openRealRun(id: string) {
-  const epoch = projectEpoch, generation = sessionGeneration;
+  const epoch = projectEpoch, generation = sessionGeneration, ticket = ++openRunTicket;
+  let detail: { run: { mode:WorkMode; objective: string; title?: string; conversationTitle?: string; conversationId: string; status: string; createdAt: string;approvalMode?:ApprovalMode; model?: {configId?: string; configModelId: string} } } | null = null;
+  try {
+    detail = await v1(`/api/v1/runs/${id}`);
+  } catch { /* 元数据缺失时仍按普通模式降级打开 */ }
+  if (epoch !== projectEpoch || generation !== sessionGeneration || ticket !== openRunTicket) return;
   closeRealSession();
   resetResearchDraft();
   error.value = '';
-  workMode.value = 'ordinary';
   restoredResearch.value = null; researchRestoreOpen.value = true; researchHandoffDraft.value = null;
-  const session = new RealRunSession(id);
-  realSession.value = session;
-  try {
-    const detail = await v1<{ run: { mode:WorkMode; objective: string; title?: string; conversationTitle?: string; conversationId: string; status: string; createdAt: string;approvalMode?:ApprovalMode; model?: {configId?: string; configModelId: string} } }>(`/api/v1/runs/${id}`);
-    if (epoch !== projectEpoch || generation !== sessionGeneration || realSession.value !== session) return;
-    workMode.value=detail.run.mode;
-    if (detail.run.model?.configId) binding.value = `${detail.run.model.configId}:${detail.run.model.configModelId}`;
+  workMode.value = detail?.run.mode ?? 'ordinary';
+  if (detail?.run.model?.configId) binding.value = `${detail.run.model.configId}:${detail.run.model.configModelId}`;
+  if (detail) {
     realRunMeta.value = { ...realRunMeta.value, [id]: { title:detail.run.conversationTitle, objective: detail.run.objective, conversationId: detail.run.conversationId, status: detail.run.status, createdAt: detail.run.createdAt,approvalMode:detail.run.approvalMode } };
     activeConversationId.value = detail.run.conversationId;
-  } catch { /* 元数据缺失时时间线仍可用 */ }
-  if (epoch !== projectEpoch || generation !== sessionGeneration || realSession.value !== session) { session.dispose(); return; }
+  }
+  const session = new RealRunSession(id);
+  realSession.value = session;
   await session.start();
+  if (epoch !== projectEpoch || generation !== sessionGeneration || realSession.value !== session) return;
   void nextTick(() => { if (preferences.value.followOutput) realTimeline.value?.scrollToBottom(); });
 }
 
 function closeRealSession() {
+  openRunTicket++;
   compactNotice.value='';
   if (realSession.value) { realSession.value.dispose(); realSession.value = null; }
 }
@@ -1037,6 +1047,8 @@ onMounted(() => {
 onUnmounted(() => {
   unsubscribeUpdateState?.();
   unsubscribeUpdateMenu?.();
+  closeRealSession();
+  if (draftSaveTimer) clearTimeout(draftSaveTimer);
   clearAttachmentDrafts();
   if (timer) clearInterval(timer);
   window.removeEventListener('keydown', onKeydown);

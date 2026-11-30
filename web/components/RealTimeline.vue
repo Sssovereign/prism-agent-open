@@ -35,7 +35,7 @@ async function restoreRemembered(){if(!pendingAnchor||!turns.value.length)return
 onBeforeUnmount(()=>remember());
 function scrollToBottom(){clearTimeout(intentTimer);userIntent=false;abandonRestore();following.value=true;if(region)region.scrollTop=region.scrollHeight;remember();}
 async function revealMessage(id:string,runId:string){
- for(let i=0;i<50&&!turns.value.some(t=>t.id===runId)&&props.session.hasOlderMessages.value;i++)await props.session.loadEarlier();
+ for(let i=0;i<50&&!disposed&&!props.session.loadError.value&&!turns.value.some(t=>t.id===runId)&&props.session.hasOlderMessages.value;i++)await props.session.loadEarlier();
  await nextTick();following.value=false;await virtualList.value?.restore({id:runId,offset:0,following:false});await nextTick();
  const element=[...(root.value?.querySelectorAll<HTMLElement>('[data-message-id]')??[])].find(e=>e.dataset.messageId===id);if(element){element.scrollIntoView({block:'center'});const target=element.querySelector<HTMLElement>('.user-bubble')??element;target.animate([{backgroundColor:'var(--selected)',boxShadow:'0 0 0 6px var(--selected)'},{backgroundColor:getComputedStyle(target).backgroundColor,boxShadow:'0 0 0 0 transparent'}],{duration:window.matchMedia('(prefers-reduced-motion: reduce)').matches?0:1200,easing:'ease-out'});}
 }

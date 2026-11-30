@@ -83,3 +83,31 @@ test('buildRequestGuard：子资源放行 data:/about:/blob:null，私网 blob �
     assert.deepEqual(await check('blob:null/123e4567-e89b-12d3-a456-426614174000'), { cancel: false });
     assert.deepEqual(await check('blob:http://127.0.0.1/123e4567-e89b-12d3-a456-426614174000'), { cancel: true });
 });
+
+test('hostVerdict：IPv4+IPv6 Fake-IP（2001:2::/48、fc00::/18）走 DoH 复核，混杂回环仍拒', async () => {
+    clearVerdictCache();
+    let dohCalls = 0;
+    const dohFn = async () => { dohCalls++; return [{ address: '1.1.1.1', family: 4 }]; };
+    const dual = await hostVerdict('dual-fake.example.com', {
+        lookupFn: async () => [{ address: '198.18.0.57', family: 4 }, { address: '2001:2::38', family: 6 }],
+        dohFn,
+    });
+    assert.deepEqual(dual, { cancel: false });
+    assert.equal(dohCalls, 1);
+
+    const fc = await hostVerdict('fc-fake.example.com', {
+        lookupFn: async () => [{ address: '198.18.0.58', family: 4 }, { address: 'fc00::1', family: 6 }],
+        dohFn,
+    });
+    assert.deepEqual(fc, { cancel: false });
+    assert.equal(dohCalls, 2);
+
+    const mixedLoopback = await hostVerdict('mixed-loopback.example.com', {
+        lookupFn: async () => [{ address: '198.18.0.59', family: 4 }, { address: '127.0.0.1', family: 4 }],
+        dohFn,
+    });
+    assert.equal(mixedLoopback.cancel, true);
+    assert.equal(mixedLoopback.reason, 'RESTRICTED_ADDRESS');
+    assert.equal(dohCalls, 2, '混杂回环地址不走 DoH 复核');
+    clearVerdictCache();
+});

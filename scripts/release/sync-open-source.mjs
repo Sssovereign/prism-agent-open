@@ -46,11 +46,12 @@ for (const doc of KEEP_DOCS) {
     if (/^(https?:|mailto:|#)/.test(target)) return whole;
     const path = target.split('#')[0];
     if (!path) return whole;
-    const resolved = posix.normalize(posix.join(posix.dirname(doc), path));
-    return keptFiles.has(resolved) ? whole : label;
+    const resolved = posix.normalize(posix.join('docs', path));
+    if (keptFiles.has(resolved)) return whole;
+    strippedLinks += 1;
+    return label;
   });
   writeFileSync(file, text);
-  strippedLinks += 1;
 }
 
 // —— 4. 私密扫描：/Users/ 个人路径与 PEM 私钥块（白名单=防泄漏代码自身的模式字面量，逐条实证） ——
@@ -65,7 +66,8 @@ const PATH_WHITELIST = new Set([
 ]);
 const offenders = [];
 for (const rel of keptFiles) {
-  if (!/\.(ts|cjs|mjs|js|vue|md|json|sql|css|html|yml|yaml|command|sh|ps1)$/.test(rel)) continue;
+  if (/(?:^|\/)(?:\.env(?:\..+)?|.*\.(?:pem|key|p12|pfx))$/.test(rel)) { offenders.push(`敏感文件 ${rel}`); continue; }
+  if (!/\.(ts|cjs|mjs|js|vue|md|json|sql|css|html|yml|yaml|command|sh|ps1|txt)$/.test(rel)) continue;
   if (PATH_WHITELIST.has(rel)) continue;
   const lines = readFileSync(join(snap, rel), 'utf8').split('\n');
   lines.forEach((line, i) => {
@@ -90,7 +92,7 @@ for (const rel of keptFiles) {
   if (OPEN_MAINTAINED.has(rel)) continue;
   const target = join(openDir, rel);
   if (!existsSync(target)) adds.push(rel);
-  else if (readFileSync(target, 'utf8') !== readFileSync(join(snap, rel), 'utf8')) updates.push(rel);
+  else if (!readFileSync(target).equals(readFileSync(join(snap, rel)))) updates.push(rel);
 }
 for (const rel of openFiles) {
   if (!OPEN_MAINTAINED.has(rel) && !keptFiles.has(rel)) deletes.push(rel);

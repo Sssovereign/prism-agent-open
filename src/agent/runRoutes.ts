@@ -256,8 +256,8 @@ export function registerRunRoutes(app: FastifyInstance, deps: RunRoutesDeps, aut
         if (!approvalId || !['approved', 'rejected'].includes(decision)) {
             throw new ApiError('VALIDATION_FAILED', 'decision须为approved或rejected');
         }
-        // 执行载体已失联时approve不可能真正执行：作废并明确报错，而不是返回200后静默失效
-        if (decision === 'approved' && !supervisor.approvalWorkerAlive(run.id, approvalId)) {
+        // 执行载体已失联时无论批准或拒绝都不可能送达：作废并明确报错，避免任务永久滞留 waiting_approval
+        if (!supervisor.approvalWorkerAlive(run.id, approvalId)) {
             supervisor.voidStaleApproval(run.id, approvalId);
             throw new ApiError('RUN_NOT_ACTIVE', '任务已中断，该审批无法执行；任务已按失败终结，可原地重试');
         }
@@ -502,7 +502,7 @@ export function registerRunRoutes(app: FastifyInstance, deps: RunRoutesDeps, aut
     app.post<{Params:{runId:string};Body:{previewToken:string}}>('/api/v1/runs/:runId/file-rewind',{schema:{body:{type:'object',required:['previewToken'],additionalProperties:false,properties:{previewToken:{type:'string',pattern:'^[0-9a-f]{64}$'}}}}},async(req,reply)=>{
         deps.updates?.assertEntryOpen();
         const run=runOwned(req.params.runId,auth(req).userId);
-        if(supervisor.active.size)throw new ApiError('CONVERSATION_BUSY','请先停止正在执行的任务，再撤销文件');
+        if([...supervisor.active.values()].some(a=>a.projectId===run.project_id))throw new ApiError('CONVERSATION_BUSY','请先停止正在执行的任务，再撤销文件');
         const result=applyFileRewind(db,deps.dataDir,run.id,req.body.previewToken);
         return ok(req,reply,result);
     });

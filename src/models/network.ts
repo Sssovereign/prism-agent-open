@@ -32,9 +32,21 @@ export function assertPinnableRequest(base: URL, req: Request): void {
     if (url.origin !== base.origin || !url.pathname.startsWith(`${base.pathname.replace(/\/$/, '')}/`) || !['GET', 'POST'].includes(req.method) || (url.search && !(url.search === '?beta=true' && url.pathname.endsWith('/v1/messages'))) || url.hash || url.username || url.password)
         throw new ApiError('POLICY_DENIED', '模型请求地址不符合当前接口配置');
 }
-/** Fake-IP proxies can return 198.18/15. Resolve only that case through fixed HTTPS DNS
- * servers; never connect to the fake address or relax the public-IP/TLS checks. */
-export function isFakeIp(ip: string): boolean { return /^198\.(18|19)\./.test(ip); }
+/** Fake-IP proxies can return RFC 2544 (198.18/15) or IPv6 fake-ip ranges
+ * (RFC 5180 2001:2::/48, Mihomo/sing-box fc00::/18). Resolve only those cases
+ * through fixed HTTPS DNS servers; never connect to the fake address or relax
+ * the public-IP/TLS checks. */
+const fakeIps = new BlockList();
+fakeIps.addSubnet('198.18.0.0', 15, 'ipv4');
+fakeIps.addSubnet('2001:2::', 48, 'ipv6');
+fakeIps.addSubnet('fc00::', 18, 'ipv6');
+export function isFakeIp(ip: string): boolean {
+    const family = isIP(ip);
+    return family === 4 ? fakeIps.check(ip, 'ipv4') : family === 6 && fakeIps.check(ip, 'ipv6');
+}
+export function needsProxyDnsFallback(addresses: ReadonlyArray<{ address: string }>): boolean {
+    return addresses.length > 0 && addresses.some(a => isFakeIp(a.address)) && addresses.every(a => isFakeIp(a.address) || publicAddress(a.address));
+}
 export function publicDnsAnswers(data: unknown): Array<{ address: string; family: number }> {
     const answers = (data as { Answer?: Array<{ type?: number; data?: string }> })?.Answer ?? [];
     const ips = answers.filter(a => a.type === 1 || a.type === 28).map(a => ({ address: String(a.data ?? ''), family: a.type === 1 ? 4 : 6 }));
@@ -42,9 +54,11 @@ export function publicDnsAnswers(data: unknown): Array<{ address: string; family
     return ips;
 }
 async function resolveProxyDns(host: string, signal: AbortSignal): Promise<{ address: string; family: number }> {
+    const local = new AbortController();
+    const combined = AbortSignal.any([signal, local.signal]);
     const attempt = (server: { ip: string; name: string; path: string }) => new Promise<{ address: string; family: number }>((resolve, reject) => {
-        if (signal.aborted) { reject(new ApiError('MODEL_TIMEOUT', '域名解析已取消')); return; }
-        const req = httpsRequest({ hostname:server.ip, servername:server.name, path:`${server.path}?name=${encodeURIComponent(host)}&type=A`, method:'GET', headers:{host:server.name,accept:'application/dns-json'}, signal }, res => {
+        if (combined.aborted) { reject(new ApiError('MODEL_TIMEOUT', '域名解析已取消')); return; }
+        const req = httpsRequest({ hostname:server.ip, servername:server.name, path:`${server.path}?name=${encodeURIComponent(host)}&type=A`, method:'GET', headers:{host:server.name,accept:'application/dns-json'}, signal: combined }, res => {
             if (res.statusCode !== 200) { res.resume(); reject(new Error('DNS_STATUS')); return; }
             const chunks: Buffer[]=[]; let bytes=0;
             res.on('data', chunk => { bytes+=chunk.length; if(bytes>16384)req.destroy(new Error('DNS_SIZE')); else chunks.push(Buffer.from(chunk)); });
@@ -60,6 +74,8 @@ async function resolveProxyDns(host: string, signal: AbortSignal): Promise<{ add
         if (signal.aborted) throw new ApiError('MODEL_TIMEOUT', '域名解析已取消');
         // 任一解析器失败（含DNS返回受限地址）都只是换路失败；全部失败统一按旧文案报错，策略不放松。
         throw new ApiError('PROVIDER_ERROR', '代理DNS解析失败，请检查网络连接');
+    } finally {
+        local.abort();
     }
 }
 /** DNS解析并固定首个公开地址；取消感知。allowLoopback仅供受控测试上游（测试证书+显式注入）使用。 */
@@ -75,7 +91,7 @@ export async function resolvePinnedAddress(host: string, signal: AbortSignal, al
             lookup(host, { all: true, verbatim: true }).catch(() => { throw new ApiError('PROVIDER_ERROR', '域名解析失败，请检查网络或代理'); }),
             aborted,
         ]);
-        if (!allowLoopback && !isIP(host) && addresses.length && addresses.every(a => isFakeIp(a.address))) return await resolveProxyDns(host, signal);
+        if (!allowLoopback && !isIP(host) && needsProxyDnsFallback(addresses)) return await resolveProxyDns(host, signal);
         const allowed = (a: { address: string }) => allowLoopback ? isLoopback(a.address) || publicAddress(a.address) : publicAddress(a.address);
         if (!addresses.length || addresses.some(a => !allowed(a)))
             throw new ApiError('POLICY_DENIED', '域名解析到受限地址，请检查代理或 DNS 设置');
@@ -131,8 +147,8 @@ export function pinnedFetch(baseUrl: string): typeof fetch {
                         headers.set(key, Array.isArray(value) ? value.join(', ') : value); resolve(new Response(Buffer.concat(chunks), { status: response.statusCode ?? 502, headers })); });
                 response.on('error', (error: unknown) => reject(new ApiError('PROVIDER_ERROR', `模型响应中断，请重试（${describeTransportError(error)}）`)));
             });
-            request.setTimeout(20000, () => request.destroy(new Error('TIMEOUT')));
-            request.on('error', (error: unknown) => reject(new ApiError(req.signal.aborted ? 'MODEL_TIMEOUT' : 'PROVIDER_ERROR', req.signal.aborted ? '连接测试已取消或超时' : `无法连接接口，请检查地址和网络（${describeTransportError(error)}）`)));
+            request.setTimeout(20000, () => request.destroy(new ApiError('MODEL_TIMEOUT', '连接测试已取消或超时')));
+            request.on('error', (error: unknown) => reject(error instanceof ApiError ? error : new ApiError(req.signal.aborted ? 'MODEL_TIMEOUT' : 'PROVIDER_ERROR', req.signal.aborted ? '连接测试已取消或超时' : `无法连接接口，请检查地址和网络（${describeTransportError(error)}）`)));
             if (bytes)
                 request.write(bytes);
             request.end();

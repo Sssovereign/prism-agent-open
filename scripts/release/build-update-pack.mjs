@@ -70,10 +70,10 @@ const walk = dir => {
     const full = join(dir, item.name);
     const rel = relative(workspace, full).replaceAll('\\', '/');
     if (item.isDirectory()) {
+      if (item.name === 'node_modules') continue;
       entries.push({ path: rel, type: 'dir' });
       walk(full);
     } else if (item.isFile()) {
-      if (item.name === 'node_modules') continue;
       const data = readFileSync(full);
       const size = data.length;
       if (size > DEFAULT_CAPS.maxFileBytes) { console.error(`单文件超限：${rel}`); process.exit(2); }

@@ -308,11 +308,20 @@ test('Anthropic协议：持久化、真实Messages线格式与凭据隔离；切
  }finally{await e.cleanup();}
 });
 
-test('公网DNS兼容：仅识别Fake-IP，DNS回答包含内网/保留地址仍拒绝', async () => {
- const {isFakeIp,publicDnsAnswers,validateEndpoint}=await import('../src/models/network.js');
- assert.equal(isFakeIp('198.18.0.1'),true);assert.equal(isFakeIp('127.0.0.1'),false);
+test('公网DNS兼容：仅识别Fake-IP（含IPv6 Fake-IP），DNS回答包含内网/保留地址仍拒绝', async () => {
+ const {isFakeIp,needsProxyDnsFallback,publicDnsAnswers,validateEndpoint}=await import('../src/models/network.js');
+ for(const ip of ['198.18.0.1','198.19.255.254','2001:2::38','2001:0002::1','fc00::1','fc00:3fff::1'])assert.equal(isFakeIp(ip),true,ip);
+ for(const ip of ['127.0.0.1','198.17.0.1','198.20.0.1','::1','2001:db8::1','fd00::1','fe80::1','2606:4700:4700::1111'])assert.equal(isFakeIp(ip),false,ip);
+ assert.equal(needsProxyDnsFallback([{address:'198.18.0.57'},{address:'2001:2::38'}]),true);
+ assert.equal(needsProxyDnsFallback([{address:'198.18.0.57'},{address:'fc00::1'}]),true);
+ assert.equal(needsProxyDnsFallback([{address:'198.18.0.57'},{address:'2606:4700:4700::1111'}]),true);
+ assert.equal(needsProxyDnsFallback([{address:'198.18.0.57'},{address:'127.0.0.1'}]),false);
+ assert.equal(needsProxyDnsFallback([{address:'198.18.0.57'},{address:'::1'}]),false);
+ assert.equal(needsProxyDnsFallback([{address:'8.8.8.8'}]),false);
+ assert.equal(needsProxyDnsFallback([]),false);
  assert.deepEqual(publicDnsAnswers({Answer:[{type:1,data:'8.8.8.8'}]}),[{address:'8.8.8.8',family:4}]);
  for(const ip of ['127.0.0.1','10.0.0.1','198.18.0.3','::1'])assert.throws(()=>publicDnsAnswers({Answer:[{type:1,data:ip}]}));
+ for(const ip of ['2001:2::38','fc00::1','::1','fe80::1'])assert.throws(()=>publicDnsAnswers({Answer:[{type:28,data:ip}]}));
  assert.throws(()=>publicDnsAnswers({Answer:[{type:1,data:'8.8.8.8'},{type:1,data:'192.168.1.1'}]}));
  assert.equal(validateEndpoint({...config,baseUrl:'https://models.example.org/v1/chat/completions'}),'https://models.example.org/v1');
  assert.equal(validateEndpoint({...config,protocol:'anthropic-messages',baseUrl:'https://models.example.org/v1/messages'}),'https://models.example.org');

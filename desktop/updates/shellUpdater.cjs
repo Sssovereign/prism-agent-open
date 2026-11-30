@@ -179,9 +179,11 @@ function createShellUpdater({
     return api.state;
   };
 
+  api.canInstall = () => api.state.phase === 'downloaded' || (api.state.phase === 'error' && !!stagedVersion);
+
   api.quitAndInstall = () => {
     // downloaded 直接安装；error 但缓存里确有已校验下载件（如安装被取消）也允许重试
-    if (api.state.phase !== 'downloaded' && !(api.state.phase === 'error' && stagedVersion)) return false;
+    if (!api.canInstall()) return false;
     setState({ phase: 'installing', error: null });
     try {
       engine.quitAndInstall(true, true); // win：/S 静默 + --force-run；mac 参数被忽略（Squirrel 自动重启）

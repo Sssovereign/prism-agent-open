@@ -52,10 +52,13 @@ export function connectMcpServer(serverId: string, command: string, args: string
     }
     let stderrTail = '';
     let exited: string | null = null;
+    let processExited = false;
     const pending = new Map<string, PendingRequest>();
     const toolsCache: { at: number; tools: McpToolDef[] } = { at: 0, tools: [] };
     let initialized = false;
+    let initPromise: Promise<void> | null = null;
     let closing = false;
+    child.stdin?.on('error', () => { /* EPIPE 等交由 write 回调与 exit 处理，防止未捕获错误打崩主进程 */ });
 
     child.stdout!.setEncoding('utf8');
     let buffer = '';
@@ -86,6 +89,7 @@ export function connectMcpServer(serverId: string, command: string, args: string
     });
     child.on('error', error => { exited = error.message.slice(0, 200); failAll(exited); });
     child.on('exit', (code, signal) => {
+        processExited = true;
         exited = signal ? `被信号 ${signal} 终止` : `退出码 ${code ?? 'null'}`;
         failAll(`MCP 服务进程已退出（${exited}）${stderrTail ? `：${stderrTail.slice(-160)}` : ''}`);
     });
@@ -122,14 +126,18 @@ export function connectMcpServer(serverId: string, command: string, args: string
 
     async function initialize(): Promise<void> {
         if (initialized) return;
-        const result = await request('initialize', {
-            protocolVersion: '2024-11-05',
-            capabilities: {},
-            clientInfo: { name: 'prism-workbench', version: '0.2.0' },
-        }, INIT_TIMEOUT_MS) as { protocolVersion?: string } | undefined;
-        if (!result) throw new Error('MCP initialize 无响应');
-        child.stdin!.write(Buffer.from(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n', 'utf8'));
-        initialized = true;
+        if (initPromise) return initPromise;
+        initPromise = (async () => {
+            const result = await request('initialize', {
+                protocolVersion: '2024-11-05',
+                capabilities: {},
+                clientInfo: { name: 'prism-workbench', version: '0.2.0' },
+            }, INIT_TIMEOUT_MS) as { protocolVersion?: string } | undefined;
+            if (!result) throw new Error('MCP initialize 无响应');
+            child.stdin!.write(Buffer.from(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n', 'utf8'), () => { /* 忽略瞬退 EPIPE */ });
+            initialized = true;
+        })().finally(() => { initPromise = null; });
+        return initPromise;
     }
 
     const connection: McpConnection = {
@@ -158,8 +166,10 @@ export function connectMcpServer(serverId: string, command: string, args: string
             closing=true;
             if (!exited) exited = reason;
             failAll(reason);
-            child.kill('SIGTERM');
-            setTimeout(() => { if (!child.killed) child.kill('SIGKILL'); }, 3000).unref();
+            if (!processExited) {
+                try { child.kill('SIGTERM'); } catch { /* already dead */ }
+                setTimeout(() => { if (!processExited && child.exitCode === null && child.signalCode === null) try { child.kill('SIGKILL'); } catch {} }, 3000).unref();
+            }
         },
         alive() { return !exited && child.exitCode === null; },
         lastError() { return exited ?? (stderrTail ? stderrTail.slice(-200) : null); },

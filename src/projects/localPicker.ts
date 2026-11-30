@@ -172,7 +172,11 @@ export class LocalProjectPicker {
                 tx.prepare('UPDATE workspace_grants SET revoked_at=?, updated_at=? WHERE project_id=? AND revoked_at IS NULL').run(now, now, projectId);
             }
             targets.forEach((item, index) => {
-                if (item.grantId || !item.ticket) return;
+                if (item.grantId) {
+                    tx.prepare('UPDATE workspace_grants SET access=?, revision=revision+1, updated_at=? WHERE id=? AND project_id=? AND access<>?').run(item.access, now, item.grantId, projectId, item.access);
+                    return;
+                }
+                if (!item.ticket) return;
                 const claimed = tx.prepare("UPDATE project_directory_pickers SET state='claimed',updated_at=? WHERE id=? AND user_id=? AND state='selected' AND expires_at>?").run(now, item.ticket.id, userId, now);
                 if (claimed.changes !== 1) throw new ApiError('VALIDATION_FAILED', '文件夹选择已失效，请重新选择');
                 tx.prepare("INSERT INTO workspace_grants(id,project_id,canonical_root,access,revision,selected_by,excludes_json,created_at,updated_at,is_primary) VALUES (?,?,?,?,1,?,'[]',?,?,?)").run(grantIds[index]!, projectId, item.root!, item.access, userId, now, now, index === 0 ? 1 : 0);

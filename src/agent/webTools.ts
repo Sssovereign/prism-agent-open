@@ -44,7 +44,7 @@ export interface WebFetchToolResult {
 
 interface PinnedResponse { status: number; headers: Headers; bytes: Buffer; url: string }
 
-async function pinnedRequest(url: URL, init: { method: string; headers: Record<string, string>; body?: Buffer; signal: AbortSignal; maxBytes: number }): Promise<PinnedResponse> {
+async function pinnedRequest(url: URL, init: { method: string; headers: Record<string, string>; body?: Buffer; signal: AbortSignal; maxBytes: number; timeoutMs?: number }): Promise<PinnedResponse> {
     const host = url.hostname.replace(/^\[|\]$/g, '');
     const chosen = await resolvePinnedAddress(host, init.signal);
     return new Promise<PinnedResponse>((resolve, reject) => {
@@ -70,8 +70,8 @@ async function pinnedRequest(url: URL, init: { method: string; headers: Record<s
             });
             response.on('error', () => reject(new ApiError('PROVIDER_ERROR', '响应中断，请重试')));
         });
-        req.setTimeout(FETCH_TIMEOUT_MS, () => req.destroy(new Error('TIMEOUT')));
-        req.on('error', error => reject(new ApiError(init.signal.aborted ? 'MODEL_TIMEOUT' : 'PROVIDER_ERROR', init.signal.aborted ? '请求已取消或超时' : `无法连接：${error.message.slice(0, 80)}`)));
+        req.setTimeout(init.timeoutMs ?? FETCH_TIMEOUT_MS, () => req.destroy(new ApiError('MODEL_TIMEOUT', '请求已取消或超时')));
+        req.on('error', error => reject(error instanceof ApiError ? error : new ApiError(init.signal.aborted ? 'MODEL_TIMEOUT' : 'PROVIDER_ERROR', init.signal.aborted ? '请求已取消或超时' : `无法连接：${error.message.slice(0, 80)}`)));
         if (init.body) req.write(init.body);
         req.end();
     });
@@ -91,13 +91,17 @@ function assertFetchableUrl(rawUrl: string): URL {
 /** MCP 远程传输复用同一传输纪律：https/DNS 钉扎/私网拒绝/大小上限。仅 POST JSON；上限对齐 runner 帧 8MiB。 */
 export async function pinnedJsonPost(rawUrl: string, headers: Record<string, string>, body: unknown, timeoutMs: number): Promise<PinnedResponse> {
     const url = assertFetchableUrl(rawUrl);
-    return pinnedRequest(url, {
+    const maxBytes = 8 * 1024 * 1024;
+    const response = await pinnedRequest(url, {
         method: 'POST',
         headers,
         body: Buffer.from(JSON.stringify(body), 'utf8'),
         signal: AbortSignal.timeout(timeoutMs),
-        maxBytes: 8 * 1024 * 1024,
+        maxBytes,
+        timeoutMs,
     });
+    const bytes = decompressResponseBytes(response.bytes, response.headers.get('content-encoding'), maxBytes);
+    return bytes === response.bytes ? response : { ...response, bytes };
 }
 
 function isIPHost(hostname: string): boolean {
@@ -117,6 +121,7 @@ async function boundedFetchPage(url: URL, hop: number, chain: string[], signal: 
         if (!location) throw new ApiError('VALIDATION_FAILED', '重定向缺少目标地址');
         const next = new URL(location, url);
         if (next.protocol !== 'https:') throw new ApiError('POLICY_DENIED', '重定向目标须仍为 https://');
+        if (next.username || next.password) throw new ApiError('POLICY_DENIED', '重定向目标不能包含账号信息');
         if (chain.includes(next.href)) throw new ApiError('VALIDATION_FAILED', '检测到重定向环');
         const nextHost = next.hostname.replace(/^\[|\]$/g, '');
         if (isIPHost(nextHost) && !publicAddress(nextHost)) throw new ApiError('POLICY_DENIED', '重定向目标不受允许');
@@ -320,9 +325,10 @@ async function requestSearchJson(request: SearchHttpRequest, provider: EnabledSe
         const response = await pinnedRequest(parsed, {
             method: request.method,
             headers: { 'user-agent': 'PrismAgent/0.2 web-search', ...request.headers },
-            body: payload, signal: controller.signal, maxBytes: MAX_SEARCH_BYTES,
+            body: payload, signal: controller.signal, maxBytes: MAX_SEARCH_BYTES, timeoutMs: SEARCH_TIMEOUT_MS,
         });
-        return parseSearchHttpResponse(response.status,response.bytes.toString('utf8'),provider);
+        const decoded = decompressResponseBytes(response.bytes, response.headers.get('content-encoding'), MAX_SEARCH_BYTES);
+        return parseSearchHttpResponse(response.status, decoded.toString('utf8'), provider);
     }
     finally { clearTimeout(timer); }
 }

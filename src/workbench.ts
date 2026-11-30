@@ -26,7 +26,7 @@ export async function buildWorkbench(dataDir: string, options: Parameters<typeof
         ? new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
         : Promise.resolve();
       server.closeAllConnections();
-      await Promise.all([closed, closeApps()]);
+      try { await closed; } finally { await closeApps(); }
     })();
   }
   return { server, product, close };

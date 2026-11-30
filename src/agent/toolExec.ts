@@ -270,15 +270,15 @@ export async function toolListDir(grant: GrantRow, args: { path: string }): Prom
     return { path: rel, entries };
 }
 
-async function walkFiles(root: string, rel: string, glob: string | undefined, out: string[], budget: { files: number }, visited = new Set<string>()): Promise<void> {
-    if (out.length >= 100 || budget.files >= 2000) return;
+async function walkFiles(root: string, rel: string, glob: string | undefined, out: string[], budget: { files: number; truncated: boolean }, visited = new Set<string>()): Promise<void> {
+    if (budget.files >= 2000) { budget.truncated = true; return; }
     const dir = join(root, rel);
     const canonical = await realpath(dir).catch(() => null);
     if (!canonical || visited.has(canonical)) return;
     visited.add(canonical);
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-        if (out.length >= 100 || budget.files >= 2000) return;
+        if (budget.files >= 2000) { budget.truncated = true; return; }
         const child = join(rel, entry.name);
         const info = await stat(join(root, child)).catch(() => null);
         if (!info) continue;
@@ -298,9 +298,10 @@ export async function toolGrep(grant: GrantRow, args: { pattern: string; path?: 
     const info = await stat(target);
     const root = info.isFile() ? dirname(target) : target;
     const files: string[] = info.isFile() ? [relative(root, target)] : [];
-    if (info.isDirectory()) await walkFiles(root, '', args.glob, files, { files: 0 });
+    const budget = { files: 0, truncated: false };
+    if (info.isDirectory()) await walkFiles(root, '', args.glob, files, budget);
     const matches: Array<{ path: string; line: number; text: string }> = [];
-    let truncated = false;
+    let truncated = budget.truncated;
     for (const file of files) {
         const full = join(root, file);
         const st = await stat(full).catch(() => null);
@@ -383,8 +384,14 @@ export async function brokerWrite(db: Db, ctx: { runId: string; invocationId: st
     else {
         await mkdir(dirname(target), { recursive: true, mode: 0o755 });
         const tmp = `${target}.prism-tmp-${randomUUID()}`;
-        await writeFile(tmp, contentBytes!, { mode: existing ? existing.mode & 0o777 : 0o644 });
-        await rename(tmp, target);
+        try {
+            await writeFile(tmp, contentBytes!, { mode: existing ? existing.mode & 0o777 : 0o644 });
+            await rename(tmp, target);
+        } catch (error) {
+            const { unlink } = await import('node:fs/promises');
+            await unlink(tmp).catch(() => undefined);
+            throw error;
+        }
     }
 
     // after hash重核（外部竞态窗口）
@@ -456,8 +463,15 @@ export async function toolWriteArtifact(db: Db, ctx: { runId: string; dataDir: s
     const dir = join(ctx.dataDir, 'artifacts', ctx.runId);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const internalPath = join(dir, `${artifactId}__${safeName}`);
-    await writeFile(internalPath + '.tmp', bytes, { mode: 0o600 });
-    await rename(internalPath + '.tmp', internalPath);
+    const tmpArtifact = internalPath + '.tmp';
+    try {
+        await writeFile(tmpArtifact, bytes, { mode: 0o600 });
+        await rename(tmpArtifact, internalPath);
+    } catch (error) {
+        const { unlink } = await import('node:fs/promises');
+        await unlink(tmpArtifact).catch(() => undefined);
+        throw error;
+    }
     const now = new Date().toISOString();
     db.tx(tx => {
         tx.prepare(`INSERT INTO artifacts(id,run_id,producer_role,display_name,mime_type,internal_path,size_bytes,hash,state,version,created_at,updated_at)

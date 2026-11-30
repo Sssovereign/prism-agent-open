@@ -15,7 +15,7 @@ interface LoginAttempt { stamps: number[] }
 const loginFailures = new Map<string, LoginAttempt>();
 const loginChecks = new Map<string, number>();
 
-function failKey(username: string, ip: string): string { return `${username}|${ip}`; }
+function failKey(username: string, ip: string): string { return `login:${username}|${ip}`; }
 
 function registerFailure(key: string, now: number): number {
   const entry = loginFailures.get(key) ?? { stamps: [] };
@@ -119,7 +119,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Db): void {
     const passwordError = newPasswordError(password);
     if (passwordError) return fail(req, reply, 'VALIDATION_FAILED', passwordError);
     if (password !== confirmation) return fail(req, reply, 'VALIDATION_FAILED', '两次密码不一致');
-    const normalized = username.toLowerCase(), key = `register|${req.ip}`, now = Date.now();
+    const normalized = username.toLowerCase(), key = `register:${req.ip}`, now = Date.now();
     if (isLocked(key, now)) return fail(req, reply, 'RESOURCE_BUSY', '创建账号过于频繁，请15分钟后重试', { status: 429 });
     registerFailure(key, now);
     if (db.db.prepare('SELECT 1 FROM users WHERE username=?').get(normalized)) return fail(req, reply, 'WRITE_CONFLICT', '这个本机用户名已被使用，请换一个');

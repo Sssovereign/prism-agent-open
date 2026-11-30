@@ -2,6 +2,7 @@
 // 更新中心（设置·关于棱镜）：业务资源包更新与 shell 静默更新（完整应用）的统一入口。
 // 状态与真实更新器同步（updates:state 推送）；任务进行中不强制退出，可稍后或取消。
 import { computed, onMounted } from 'vue';
+import MarkdownText from './MarkdownText.vue';
 import { checkForUpdates, downloadUpdate, downloadInstaller, openInstaller, applyUpdate, cancelUpdateApply, downloadShellUpdate, applyShellUpdate, prismUpdates, refreshUpdateStatus, updateCenter, describeUpdateError } from '../updates';
 import { updatePreference } from '../ui/updatePreference';
 
@@ -14,7 +15,8 @@ const shell = computed(() => preference.value.shell);
 const installer = computed(() => preference.value.installer);
 const installerPercent = computed(() => installer.value?.totalBytes ? Math.max(0, Math.min(100, Math.round(installer.value.receivedBytes / installer.value.totalBytes * 100))) : 0);
 const installerBusy = computed(() => ['downloading', 'verifying'].includes(installer.value?.phase ?? ''));
-const applying = computed(() => !!status.value?.pendingApply || status.value?.phase === 'waiting-idle');
+const applying = computed(() => !!status.value?.pendingApply || status.value?.phase === 'waiting-idle' || status.value?.phase === 'applying' || preference.value.phase === 'shell-installing');
+const transferBusy = computed(() => ['downloading', 'verifying', 'shell-downloading', 'shell-installing'].includes(preference.value.phase ?? ''));
 const available = computed(() => status.value?.available ?? null);
 const progressPercent = computed(() => {
   const progress = status.value?.downloadProgress;
@@ -112,7 +114,7 @@ async function onRetry(): Promise<void> {
       <button v-if="preference.offerInstaller && installer?.phase !== 'ready'" class="btn mp-primary" type="button" :disabled="!prismUpdates?.downloadInstaller || updateCenter.busyAction !== '' || applying || installerBusy" @click="downloadInstaller">{{ installer?.phase === 'error' ? '重新下载安装包' : installerBusy ? '正在下载安装包…' : '下载完整安装包' }}</button>
       <button v-if="installer?.phase === 'ready'" class="btn mp-primary" type="button" :disabled="updateCenter.busyAction !== '' || applying" @click="openInstaller()">打开安装包</button>
       <button v-if="installer?.phase === 'ready'" class="btn" type="button" :disabled="updateCenter.busyAction !== ''" @click="openInstaller(true)">打开所在文件夹</button>
-      <button v-if="prismUpdates" class="btn" type="button" :disabled="updateCenter.busyAction !== '' || applying || installerBusy" @click="checkForUpdates">检查更新</button>
+      <button v-if="prismUpdates" class="btn" type="button" :disabled="updateCenter.busyAction !== '' || applying || installerBusy || transferBusy" @click="checkForUpdates">检查更新</button>
       <button v-if="status?.phase === 'available' && available" class="btn mp-primary" type="button" :disabled="updateCenter.busyAction !== '' || applying" @click="onDownload">下载更新</button>
       <button v-if="status?.phase === 'ready' && available" class="btn mp-primary" type="button" :disabled="updateCenter.busyAction !== '' || applying" @click="onApply">更新并重启</button>
       <button v-if="status?.phase === 'ready'" class="text-btn" type="button" :disabled="applying" @click="emit('close')">稍后</button>
@@ -120,9 +122,9 @@ async function onRetry(): Promise<void> {
       <button v-if="canRetry" class="btn" type="button" :disabled="updateCenter.busyAction !== ''" @click="onRetry">重试</button>
     </div>
     <p v-if="preference.offerInstaller && !prismUpdates?.downloadInstaller" class="settings-footnote">当前桌面宿主尚不支持应用内下载完整安装包，需要先安装支持此功能的新版应用。</p>
-    <div v-if="available?.notes" class="update-notes">
-      <strong>版本说明</strong>
-      <pre>{{ available.notes }}</pre>
+    <div v-if="available?.notes?.trim()" class="update-notes">
+      <strong class="update-notes-title">版本说明</strong>
+      <div class="update-notes-body"><MarkdownText :text="available.notes" /></div>
     </div>
     <p v-if="!prismUpdates" class="settings-footnote">当前运行方式不支持应用内更新（浏览器或源码部署）；桌面版安装后可用。</p>
   </div>
@@ -135,6 +137,15 @@ async function onRetry(): Promise<void> {
 .update-progress-fill{display:block;height:100%;background:#2563eb;transition:width .3s ease}
 .installer-download{padding:10px;border-radius:8px;background:var(--bg-card);overflow-wrap:anywhere}
 .installer-download p{margin:6px 0;font-size:var(--text-ui-sm)}
-.update-notes{margin-top:10px;font-size:var(--text-ui-sm)}
-.update-notes pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0;padding:8px 10px;background:var(--bg-card);border-radius:8px;font-size:var(--text-ui-sm);max-height:220px;overflow:auto}
+.update-notes{margin-top:12px;display:flex;flex-direction:column;gap:6px}
+.update-notes-title{font-size:var(--text-ui-sm);font-weight:600;color:var(--fg)}
+.update-notes-body{padding:12px 14px;background:var(--bg-card);border:1px solid color-mix(in srgb,var(--border) 75%,transparent);border-radius:10px;max-height:280px;overflow:auto;color:var(--fg)}
+.update-notes-body :deep(.markdown-text){font-size:var(--text-ui-sm);line-height:1.7}
+.update-notes-body :deep(h1),.update-notes-body :deep(h2){margin:12px 0 6px;font-size:var(--text-ui-base);font-weight:600;line-height:1.4}
+.update-notes-body :deep(h3),.update-notes-body :deep(h4){margin:10px 0 4px;font-size:var(--text-ui-sm);font-weight:600;color:var(--fg);line-height:1.45}
+.update-notes-body :deep(p){margin:6px 0}
+.update-notes-body :deep(ul),.update-notes-body :deep(ol){margin:6px 0;padding-left:18px;display:flex;flex-direction:column;gap:4px}
+.update-notes-body :deep(li){line-height:1.65;color:var(--fg-subtle)}
+.update-notes-body :deep(li strong){color:var(--fg);font-weight:600}
+.update-notes-body :deep(code){font-size:11px;padding:1px 5px;border-radius:5px;background:color-mix(in srgb,var(--fg) 8%,transparent);color:var(--fg)}
 </style>

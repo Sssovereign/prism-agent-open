@@ -48,9 +48,12 @@ else {
     if (!backend || backend.exitCode !== null || backend.signalCode !== null || shutdownStarted) return;
     event.preventDefault(); shutdownStarted = true;
     const child = backend;
-    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 15000);
     child.once('exit', () => { clearTimeout(timer); backend = undefined; app.quit(); });
-    if (child.connected) child.send({ type: 'shutdown' }); else child.kill();
+    try {
+      if (child.connected) child.send({ type: 'shutdown' }, err => { if (err) try { child.kill(); } catch {} });
+      else child.kill();
+    } catch { try { child.kill(); } catch {} }
   });
   app.whenReady().then(start).catch(error => {
     dialog.showErrorBox('棱镜启动失败', `${error.message}\n日志：${app.getPath('userData')}/desktop.log`);
@@ -335,11 +338,14 @@ function waitForShellInstall() {
   });
 }
 
+const canApplyShell = () => typeof shellUpdater?.canInstall === 'function' ? shellUpdater.canInstall() : shellUpdater?.state?.phase === 'downloaded';
+const withShellStatus = base => (base && typeof base === 'object' && shellUpdater ? { ...base, shellUpdate: shellUpdater.state } : base);
+
 /** shell层（完整应用）安装：空闲门禁后 quitAndInstall。before-quit 负责排空后端，
  * 安装器静默覆盖并自动重启；不写 pending、不换工作区、不做健康门禁（整包由 electron-updater 校验）。 */
 async function applyShellUpdate() {
   if (applyFlow) return { ok: false, error: 'UPDATE_ALREADY_APPLYING' };
-  if (!shellUpdater || shellUpdater.state.phase !== 'downloaded') { broadcastState(); return { ok: false, error: 'SHELL_UPDATE_NOT_READY' }; }
+  if (!shellUpdater || !canApplyShell()) { broadcastState(); return { ok: false, error: 'SHELL_UPDATE_NOT_READY' }; }
   const applyId = randomBytes(8).toString('hex');
   const releaseId = `shell-${shellUpdater.state.version ?? 'unknown'}`;
   applyFlow = { releaseId, applyId, cancelled: false, noCancel: false };
@@ -397,17 +403,17 @@ function registerUpdateIpc() {
     if (!trusted(event)) throw new Error('UNTRUSTED_SENDER');
     if (applyFlow) return mergedStatus();
     if (shellUpdater?.supported) void shellUpdater.check({ manual: true }); // 结果经 updates:state 推送
-    return updater.checkNow({ manual: true });
+    return withShellStatus(await updater.checkNow({ manual: true }));
   });
   ipcMain.handle('updates:download', async (event, releaseId) => {
     if (!trusted(event)) throw new Error('UNTRUSTED_SENDER');
     if (applyFlow) throw new Error('UPDATE_ALREADY_APPLYING');
-    return updater.download(releaseIdArg(releaseId));
+    return withShellStatus(await updater.download(releaseIdArg(releaseId)));
   });
   ipcMain.handle('updates:download-installer', async event => {
     if (!trusted(event) || event.senderFrame !== window.webContents.mainFrame) throw new Error('UNTRUSTED_SENDER');
     if (applyFlow) throw new Error('UPDATE_ALREADY_APPLYING');
-    return updater.downloadInstaller();
+    return withShellStatus(await updater.downloadInstaller());
   });
   ipcMain.handle('updates:open-installer', async (event, reveal) => {
     if (!trusted(event) || event.senderFrame !== window.webContents.mainFrame) throw new Error('UNTRUSTED_SENDER');
@@ -431,7 +437,7 @@ function registerUpdateIpc() {
   ipcMain.handle('updates:apply-shell', event => {
     if (!trusted(event)) throw new Error('UNTRUSTED_SENDER');
     if (applyFlow) return { started: false, reason: '已有更新在进行' };
-    if (shellUpdater?.state.phase !== 'downloaded') return { started: false, reason: '新版本尚未下载完成' };
+    if (!canApplyShell()) return { started: false, reason: '新版本尚未下载完成' };
     void applyShellUpdate(); // 空闲门禁在后台执行，进度经 updates:state 推送
     return { started: true };
   });

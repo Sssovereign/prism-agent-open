@@ -123,3 +123,14 @@ test('non-retryable families still win over structured network codes (quota/auth
     assert.equal(auth.code, 'CREDENTIAL_REQUIRED');
     assert.equal(auth.retryable, false);
 });
+
+test('prism Chinese connect/idle timeouts and diagnostic MODEL_TIMEOUT classify as retryable MODEL_TIMEOUT', () => {
+    for (const text of ['连接模型接口超时', '模型流空闲超过90秒']) {
+        const res = classifyModelError(failing(text));
+        assert.equal(res.code, 'MODEL_TIMEOUT', text);
+        assert.equal(res.retryable, true, text);
+    }
+    const diag = classifyModelError(withDiagnostic('MODEL_TIMEOUT', 'upstream stalled'));
+    assert.equal(diag.code, 'MODEL_TIMEOUT');
+    assert.equal(diag.retryable, true);
+});

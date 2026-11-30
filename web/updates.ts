@@ -81,11 +81,16 @@ export async function refreshUpdateStatus(): Promise<void> {
   } catch (error) { updateCenter.notice = describeUpdateError(error); }
 }
 
+function mergeUpdateStatus(next: UpdatesStatus): UpdatesStatus {
+  const prevShell = updateCenter.status?.shellUpdate;
+  return next.shellUpdate === undefined && prevShell !== undefined ? { ...next, shellUpdate: prevShell } : next;
+}
+
 export async function checkForUpdates(): Promise<void> {
   if (!prismUpdates) return;
   updateCenter.busyAction = 'check';
   updateCenter.notice = '';
-  try { updateCenter.status = await prismUpdates.check(); }
+  try { updateCenter.status = mergeUpdateStatus(await prismUpdates.check()); }
   catch (error) { updateCenter.notice = describeUpdateError(error); }
   finally { updateCenter.busyAction = ''; }
 }
@@ -94,7 +99,7 @@ export async function downloadUpdate(releaseId: string): Promise<void> {
   if (!prismUpdates) return;
   updateCenter.busyAction = 'download';
   updateCenter.notice = '';
-  try { updateCenter.status = await prismUpdates.download(releaseId); }
+  try { updateCenter.status = mergeUpdateStatus(await prismUpdates.download(releaseId)); }
   catch (error) { updateCenter.notice = describeUpdateError(error); }
   finally { updateCenter.busyAction = ''; }
 }
@@ -102,7 +107,7 @@ export async function downloadUpdate(releaseId: string): Promise<void> {
 export async function downloadInstaller(): Promise<void> {
   if (!prismUpdates?.downloadInstaller) return;
   updateCenter.busyAction = 'installer'; updateCenter.notice = '';
-  try { updateCenter.status = await prismUpdates.downloadInstaller(); }
+  try { updateCenter.status = mergeUpdateStatus(await prismUpdates.downloadInstaller()); }
   catch (error) { updateCenter.notice = describeUpdateError(error); }
   finally { updateCenter.busyAction = ''; }
 }

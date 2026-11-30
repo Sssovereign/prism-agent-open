@@ -113,11 +113,13 @@ export function registerModelRoutes(app: FastifyInstance, db: Db, transport?: Mo
         if (revision !== row.revision) throw new ApiError('CONFIG_CHANGED', '配置已在其他窗口更新，请重新载入后再保存');
         const current = view(row, s);
         const data = input({preset:current.preset,protocol:current.protocol,name:current.name,baseUrl:current.baseUrl,models:current.models,...rest}), now = new Date().toISOString();
-        if (data.searchEnabled === true && enabled === false)
+        const nextEnabled = enabled === undefined ? !!row.enabled : enabled;
+        if (data.searchEnabled === true && !nextEnabled)
             throw new ApiError('VALIDATION_FAILED', '接口停用时不能启用联网搜索');
-        // 能力位解析：显式勾选→按新地址推导；显式取消→清空；未传→保持现状，但地址变更致推导失效时联动解除
+        // 能力位解析：停用强制清空；显式勾选→按新地址推导；显式取消→清空；未传→保持现状，但地址变更致推导失效时联动解除
         let nextSearchProvider: string | null;
-        if (data.searchEnabled === true) nextSearchProvider = resolveSearchProvider(data.baseUrl, true);
+        if (!nextEnabled) nextSearchProvider = null;
+        else if (data.searchEnabled === true) nextSearchProvider = resolveSearchProvider(data.baseUrl, true);
         else if (data.searchEnabled === false) nextSearchProvider = null;
         else if (row.search_provider && searchReuseForBaseUrl(data.baseUrl)?.provider !== row.search_provider) nextSearchProvider = null;
         else nextSearchProvider = row.search_provider;

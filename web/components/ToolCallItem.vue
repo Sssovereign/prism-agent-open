@@ -44,11 +44,11 @@ const entrance=ref(props.session&&props.item ? claimToolEntrance(props.session,p
  props.session.isActive.value&&props.item.state==='running') : false);
 let entranceTimer: ReturnType<typeof setTimeout> | undefined;
 let request=0;
-async function load(){if(!props.item||!props.session||loading.value)return;const ticket=++request;loading.value=true;error.value='';try{await props.session.loadToolResult(props.item.invocationId);}catch(e){if(ticket===request)error.value=e instanceof Error?e.message:'详情读取失败';}finally{if(ticket===request)loading.value=false;}}
+async function load(force: boolean | unknown = false){const forceReload = force === true;if(!props.item||!props.session||(loading.value&&!forceReload))return;const ticket=++request;loading.value=true;error.value='';try{await props.session.loadToolResult(props.item.invocationId);}catch(e){if(ticket===request)error.value=e instanceof Error?e.message:'详情读取失败';}finally{if(ticket===request)loading.value=false;}}
 function toggle(value:boolean){open.value=value;if(props.session)saveDisclosureChoice(props.session,choiceKey.value,value);if(value&&!detail.value?.resultLoaded)void load();}
 watch(choiceKey,()=>{request++;loading.value=false;error.value='';open.value=props.session?readDisclosureChoice(props.session,choiceKey.value)??false:false;});
 // A result arriving while its details are open updates in place, not a remount/entrance animation.
-watch(()=>props.item?.state,()=>{if(open.value&&!detail.value?.resultLoaded)void load();});
+watch(()=>props.item?.state,state=>{if(open.value&&!detail.value?.resultLoaded)void load(!!state&&!['running','awaiting_approval'].includes(state));});
 function visibility(){visible.value=!document.hidden;if(!visible.value)entrance.value=false;}
 onMounted(()=>{visibility();document.addEventListener('visibilitychange',visibility);if(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)entrance.value=false;if(entrance.value)entranceTimer=setTimeout(()=>entrance.value=false,1000);if(open.value&&!detail.value?.resultLoaded)void load();});
 onBeforeUnmount(()=>{request++;clearTimeout(entranceTimer);document.removeEventListener('visibilitychange',visibility);});

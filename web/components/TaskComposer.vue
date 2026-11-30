@@ -367,8 +367,8 @@ function onTextareaKeydown(e: KeyboardEvent): void {
   if (ignoredKeyEvent(e)) return;
   if (panelOpen.value && plainKey(e)) {
     const total = flatSuggestions.value.length;
-    if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); selectedIndex.value = Math.min(selectedIndex.value + 1, total - 1); return; }
-    if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); selectedIndex.value = Math.max(selectedIndex.value - 1, 0); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); if (total > 0) selectedIndex.value = Math.min(selectedIndex.value + 1, total - 1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); if (total > 0) selectedIndex.value = Math.max(selectedIndex.value - 1, 0); return; }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePanel(getPromptInputTriggerSignature(activeTrigger.value)); return; }
     if ((e.key === 'Enter' || e.key === 'Tab') && total > 0) {
       e.preventDefault(); e.stopPropagation();

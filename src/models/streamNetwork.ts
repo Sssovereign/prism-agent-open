@@ -105,6 +105,11 @@ export function streamingPinnedFetch(baseUrl: string, profile: StreamProfile): {
                     }, profile.idleTimeoutMs);
                     idleTimer.unref?.();
                 };
+                const onAbort = () => destroyWith(new ApiError('MODEL_TIMEOUT', '模型请求已取消'));
+                const cleanupStream = () => {
+                    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+                    signal.removeEventListener('abort', onAbort);
+                };
                 const stream = new ReadableStream<Uint8Array>({
                     start(controller) {
                         streamController = controller;
@@ -113,6 +118,7 @@ export function streamingPinnedFetch(baseUrl: string, profile: StreamProfile): {
                             armIdle();
                             pushed += chunk.length;
                             if (pushed > profile.responseLimitBytes) {
+                                cleanupStream();
                                 destroyWith(new ApiError('INPUT_TOO_LARGE', `单次模型响应超过大小限制（>${Math.round(profile.responseLimitBytes / (1024 * 1024))}MiB）`));
                                 return;
                             }
@@ -120,21 +126,22 @@ export function streamingPinnedFetch(baseUrl: string, profile: StreamProfile): {
                             catch { /* 下游已关闭 */ }
                         });
                         response.on('end', () => {
-                            if (idleTimer) clearTimeout(idleTimer);
+                            cleanupStream();
                             try { controller.close(); } catch { /* already closed */ }
                         });
                         response.on('error', (error: unknown) => {
-                            if (idleTimer) clearTimeout(idleTimer);
+                            cleanupStream();
                             failStream(error);
                         });
                     },
                     cancel() {
-                        if (idleTimer) clearTimeout(idleTimer);
+                        cleanupStream();
                         request.destroy();
                     },
                 });
                 // 客户端取消：关闭socket（断言：取消后上游连接中断）。
-                signal.addEventListener('abort', () => destroyWith(new ApiError('MODEL_TIMEOUT', '模型请求已取消')), { once: true });
+                if (signal.aborted) onAbort();
+                else signal.addEventListener('abort', onAbort, { once: true });
                 settled = true;
                 resolveResponse(new Response(stream, { status, headers }));
             });
