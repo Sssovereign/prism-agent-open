@@ -1,17 +1,16 @@
 <script setup lang="ts">
-import {onMounted,onBeforeUnmount,ref,watch,computed,nextTick,withDefaults} from 'vue';
+import {onMounted,onBeforeUnmount,ref,shallowRef,watch,computed,nextTick} from 'vue';
 import type {CriterionEvaluation,ResearchObjectionTarget,ResearchSubject,ResearchView,ResearchRecord,ResearchSubmission,ResearchReport} from '../../contracts/research';
-import {v1} from '../api';
+import {v1,v1Conditional} from '../api';
+import {ResearchFeed} from '../view-model/researchFeed';
 import MarkdownText from './MarkdownText.vue';
 import ModeIcon from './ModeIcon.vue';
 import UiIcon from './UiIcon.vue';
 import ResearchObjectionForm from './ResearchObjectionForm.vue';
 import CopyMessageButton from '../conversation/CopyMessageButton.vue';
-import ResearchRail from './ResearchRail.vue';
-import type {ResearchRailItem} from './ResearchRail.vue';
 import {t} from '../ui/i18n/index';
-import {phaseNavLabel,phaseAtScroll,railGroupKey,claimTargetIndex,speechSummary,inputViewOf,majorityVerdict,dispositionFields,reviewSubjectFor,reviewCriteriaFor,storedClaims,linkRecordRefs,type ClaimTarget,type ResearchCriterionDraft} from '../view-model/research';
-const props=withDefaults(defineProps<{runId:string;status:string;mode:'debate'|'jury';busy:boolean;failure?:string;objective?:string;withRail?:boolean}>(),{withRail:true});
+import {canRequestEarlySummary,phaseNavLabel,phaseAtScroll,researchProgress,researchAnchorTop,claimTargetIndex,speechSummary,inputViewOf,majorityVerdict,dispositionFields,reviewSubjectFor,reviewCriteriaFor,storedClaims,linkRecordRefs,type ClaimTarget,type ResearchCriterionDraft} from '../view-model/research';
+const props=defineProps<{runId:string;status:string;mode:'debate'|'jury';busy:boolean;failure?:string;objective?:string;connected?:boolean;revision?:number;authExpired?:boolean}>();
 export interface ResearchReviewDraft {
  sourceRunId:string;
  objective:string;
@@ -22,9 +21,24 @@ export interface ResearchReviewDraft {
 const emit=defineEmits<{(e:'retry'):void;(e:'review',draft:ResearchReviewDraft):void;(e:'settings'):void;(e:'continue'):void;(e:'handoff',prefill:ResearchHandoffPrefill):void;(e:'open-source',runId:string):void}>();
 interface Phase {id:string;participantId:string;label:string;role:string;ordinal:number;phaseKey?:string;roundNo?:number;status:string;sealed:boolean;view:ResearchView|null;output:ResearchSubmission|null;model?:{displayName?:string;modelId?:string};activity?:{tools:Record<string,number>;modelRequests:number};rejections?:{count:number;last:{at:string;message:string;diagnostic?:{category?:string;path?:string;hint?:string;repairAttempt?:number;maxRepairs?:number}}|null}}
 interface ProtocolInfo {policyVersion:string;verdicts:string[];decision:{required:boolean;proposition:string;candidates:Array<{id:string;text:string}>}|null;subject:{title:string;content:string}|null;criteria:Array<{id:string;text:string;mustHave:boolean}>|null}
-const snapshot=ref<{phases:Phase[];records:ResearchRecord[];report:ResearchReport|null;protocol?:ProtocolInfo;failure?:{message?:string};sourceRunId?:string|null}|null>(null),error=ref(''),actionBusy=ref(false);
+type Snapshot={phases:Phase[];records:ResearchRecord[];report:ResearchReport|null;protocol?:ProtocolInfo;failure?:{message?:string};sourceRunId?:string|null};
+const snapshot=shallowRef<Snapshot|null>(null),error=ref(''),loadFailure=ref(''),actionBusy=ref(false);
+const pageVisible=ref(true),online=ref(true);
+const reportTextOpen=ref(false);
+const feed=new ResearchFeed<Snapshot>({
+ read:(id,tag,signal)=>v1Conditional<Snapshot>(`/api/v1/runs/${encodeURIComponent(id)}/research`,tag,signal),
+ replace:data=>{snapshot.value=data;},
+ error:failure=>{loadFailure.value=failure===null?'':failure instanceof Error?failure.message:t('research.loadFailed');},
+});
+function updateFeed(){
+ if(props.authExpired){feed.dispose();snapshot.value=null;loadFailure.value=t('research.signIn');return;}
+ feed.update({runId:props.runId,status:props.status,revision:props.revision??0,connected:!!props.connected,visible:pageVisible.value,online:online.value});
+}
+function updateAvailability(){pageVisible.value=!document.hidden;online.value=navigator.onLine;updateFeed();}
+watch(()=>[props.runId,props.status,props.revision,props.connected,props.authExpired],updateFeed);
+onMounted(()=>{document.addEventListener('visibilitychange',updateAvailability);window.addEventListener('online',updateAvailability);window.addEventListener('offline',updateAvailability);updateAvailability();});
 const flow=ref<HTMLElement>();
-let timer:ReturnType<typeof setTimeout>|undefined,disposed=false,epoch=0;
+let flashTimer:ReturnType<typeof setTimeout>|undefined;
 const roleLabel=(label:string)=>t(`research.role.${label}`);
 const states=():Record<string,string>=>({pending:t('research.state.pending'),running:t('research.state.running'),succeeded:t('research.state.succeeded'),failed:t('research.state.failed'),cancelled:t('research.state.cancelled'),skipped:t('research.state.skipped')});
 const runStates=computed<Record<string,string>>(()=>({created:t('research.runState.created'),running:t('research.runState.running'),succeeded:t('research.runState.succeeded'),failed:t('research.runState.failed'),cancelled:t('research.runState.cancelled'),waiting_input:t('research.runState.waiting')}));
@@ -48,20 +62,12 @@ const modeLabel=computed(()=>props.mode==='debate'?t('mode.debate.label'):t('mod
 const navLabelOf=(phase:Phase)=>phaseNavLabel(phase,{role:roleLabel(phase.label),opening:t('research.phase.opening'),round:(round:number)=>t('research.phase.round',{round})});
 const nav=computed(()=>(snapshot.value?.phases??[]).map(phase=>({id:phase.id,label:navLabelOf(phase),status:phase.status,sealed:phase.sealed,active:navActive.value===phase.id})));
 const navActive=ref('');
-// —— 左缘阶段导航轨（ConversationRail 同款交互）：每阶段一线，换组留空档，点击定位发言卡 ——
-const railItems=computed<ResearchRailItem[]>(()=>{
- const phases=snapshot.value?.phases??[];const stateTexts=states();
- return phases.map((phase,index)=>({
-  id:phase.id,label:navLabelOf(phase),
-  stateText:phase.sealed?t('research.sealed'):(stateTexts[phase.status]||phase.status),
-  running:phase.status==='running',
-  excerpt:speechSummary(phase.output)||t('research.rail.noSpeech'),
-  gap:index>0&&railGroupKey(phase)!==railGroupKey(phases[index-1]!),
- }));
-});
-function onRailLocate(item:ResearchRailItem){navActive.value=item.id;void scrollToAnchor(item.id);}
-// —— 吸顶与停留：导航条滚过原位后吸顶（毛玻璃）；视口锚线（顶下96px，对齐会话轨阈值）之上
-//    最后一个阶段算「当前停留」，随滚动实时更新胶囊与导轨的深浅标识，触底兜底末阶段。 ——
+const visiblePhases=computed(()=>(snapshot.value?.phases??[]).filter(p=>snapshot.value?.report||p.status!=='pending'));
+const progress=computed(()=>researchProgress(props.mode,snapshot.value?.phases??[]));
+const liveProgressLabel=computed(()=>progress.value.current
+ ? t('research.progress.current',{phase:navLabelOf(progress.value.current)})
+ : runStates.value[props.status]||props.status);
+// 阶段导航的当前项只表示阅读位置；执行中另用已落库状态与文案显示。
 const navEl=ref<HTMLElement>(),navPinned=ref(false);
 let scroller:HTMLElement|null=null;
 function findScroller():HTMLElement|null{
@@ -74,9 +80,9 @@ function syncNav(){
  if(!scroller||!navEl.value||!flow.value)return;
  const base=scroller.getBoundingClientRect().top;
  navPinned.value=navEl.value.getBoundingClientRect().top-base<=0.5;
- const entries=[...flow.value.querySelectorAll<HTMLElement>('[data-phase-id]')].map(el=>({id:el.dataset.phaseId??'',top:el.getBoundingClientRect().top-base}));
- const atBottom=scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<=4;
- const current=phaseAtScroll(entries,96,atBottom);
+ const entries=[...flow.value.querySelectorAll<HTMLElement>('[data-phase-id]')].filter(el=>el.getClientRects().length>0).map(el=>({id:el.dataset.phaseId??'',top:el.getBoundingClientRect().top-base}));
+ const atBottom=scroller.scrollHeight>scroller.clientHeight+4&&scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<=4;
+ const current=phaseAtScroll(entries,navEl.value.offsetHeight+16,atBottom);
  if(current!==navActive.value)navActive.value=current;
 }
 onMounted(()=>{scroller=findScroller();scroller?.addEventListener('scroll',syncNav,{passive:true});window.addEventListener('resize',syncNav);});
@@ -90,6 +96,7 @@ function targetText(target:ClaimTarget){return `${target.roleLabel}${target.roun
 // 输入视野：固定视图的分类摘要（资料/发言/补充），联网搜索状态取冻结视图tools。
 const inputViews=computed(()=>(snapshot.value?.phases??[]).filter(p=>p.view).map(phase=>({phase,summary:inputViewOf(phase.view!,snapshot.value?.records??[])})));
 const reportSummary=computed(()=>snapshot.value?.report?.summary?.trim()??'');
+watch(()=>snapshot.value?.report?.runId,()=>{reportTextOpen.value=!!snapshot.value?.report&&!reportSummary.value;});
 const majority=computed(()=>majorityVerdict(snapshot.value?.report?.tally));
 const outcome=computed(()=>{
  const report=snapshot.value?.report;
@@ -183,6 +190,7 @@ defineExpose({revealPhase:(phaseId:string)=>{navActive.value=phaseId;return scro
 const objectionOpen=ref<'claim'|'conclusion'|null>(null),objectionClaimId=ref(''),objectionText=ref(''),objectionBusy=ref(false);
 const objectionError=ref('');
 let objectionSubmission:{text:string;id:string}|null=null;
+const canSummarize=computed(()=>canRequestEarlySummary(props.mode,props.status,snapshot.value?.phases??[]));
 const runActive=computed(()=>['created','running','waiting_input'].includes(props.status));
 async function openObjection(type:'claim'|'conclusion',claimId=''){
  if(objectionBusy.value)return;
@@ -210,7 +218,7 @@ async function submitObjection(){
   if(runActive.value){
    if(objectionSubmission?.text!==text)objectionSubmission={text,id:crypto.randomUUID()};
    await v1(`/api/v1/runs/${props.runId}/steer`,{method:'POST',body:JSON.stringify({text,clientMessageId:objectionSubmission.id,target})});
-   closeObjection();await load();
+   closeObjection();feed.refresh();
   }else{
    startReview(target,text);
   }
@@ -225,8 +233,15 @@ async function scrollToAnchor(anchor:string,kind:'phase'|'record'|'claim'='phase
  for(let section:HTMLElement|null=el;section&&section!==flow.value;section=section.parentElement){
   if(section instanceof HTMLDetailsElement)section.open=true;
  }
- el.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'center'});
- flash.value=anchor;setTimeout(()=>{if(flash.value===anchor)flash.value='';},1600);
+ if(anchor==='report-conclusion')reportTextOpen.value=true;
+ await nextTick();
+ if(!el.isConnected)return;
+ const behavior=document.documentElement.dataset.reduceMotion==='true'||matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth';
+ const container=scroller??findScroller();
+ if(container)container.scrollTo({top:researchAnchorTop(container.scrollTop,container.getBoundingClientRect().top,el.getBoundingClientRect().top,navEl.value?.offsetHeight??0),behavior});
+ else el.scrollIntoView({block:'start',behavior});
+ clearTimeout(flashTimer);
+ flash.value=anchor;flashTimer=setTimeout(()=>{if(flash.value===anchor)flash.value='';},1600);
 }
 async function locateClaim(claimId:string){navActive.value=claimTargets.value.get(claimId)?.phaseId??'';await scrollToAnchor(claimId,'claim');}
 function withRecordLinks(text:string){return linkRecordRefs(text,snapshot.value?.records??[]);}
@@ -242,45 +257,55 @@ function jumpToSection(id:string){
  void scrollToAnchor(id,'phase');
 }
 const inheritedClaims=computed(()=>new Map((snapshot.value?.records??[]).map(record=>[record.id,storedClaims(record).filter(claim=>claimTargets.value.get(claim.id)?.phaseId===null)])));
-async function load(){
- const id=props.runId,generation=++epoch;clearTimeout(timer);
- try{const data=await v1<NonNullable<typeof snapshot.value>>(`/api/v1/runs/${id}/research`);if(!disposed&&generation===epoch){snapshot.value=data;error.value='';}}
- catch(e){if(!disposed&&generation===epoch)error.value=e instanceof Error?e.message:t('research.loadFailed');}
- finally{if(!disposed&&generation===epoch&&!['succeeded','failed','cancelled'].includes(props.status))timer=setTimeout(load,1500);}
-}
-async function summarize(){actionBusy.value=true;try{await v1(`/api/v1/runs/${props.runId}/research/summarize`,{method:'POST',body:'{}'});await load();}catch(e){error.value=e instanceof Error?e.message:t('research.summarizeFailed');}finally{actionBusy.value=false;}}
-watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer);clearTimeout(copiedTimer);});
+function jumpSelect(event:Event){const select=event.target as HTMLSelectElement;if(select.value)jumpToSection(select.value);}
+async function summarize(){actionBusy.value=true;error.value='';try{await v1(`/api/v1/runs/${props.runId}/research/summarize`,{method:'POST',body:'{}'});feed.refresh();}catch(e){error.value=e instanceof Error?e.message:t('research.summarizeFailed');}finally{actionBusy.value=false;}}
+onBeforeUnmount(()=>{
+ feed.dispose();clearTimeout(flashTimer);clearTimeout(copiedTimer);
+ document.removeEventListener('visibilitychange',updateAvailability);window.removeEventListener('online',updateAvailability);window.removeEventListener('offline',updateAvailability);
+});
 </script>
 <template>
 <article ref="flow" class="research-flow" :class="{ 'has-report': snapshot?.report }" :aria-label="t('research.nav.label')" @click="onFlowClick">
- <!-- 左缘阶段导轨：绝对定位锚定 conversation-region（与 ConversationRail 同几何），随内容滚动保持悬浮。 -->
- <ResearchRail v-if="withRail&&railItems.length>=2" :items="railItems" :active-id="navActive" @locate="onRailLocate" />
- <!-- 顶部吸顶目录：有报告时含摘要/完整结论快捷入口，其后接各阶段胶囊 -->
+ <!-- 只有一处阶段导航：宽窗标签、窄窗下拉。正在执行的阶段由进度行单独标识。 -->
  <nav v-if="nav.length||snapshot?.report" ref="navEl" class="phase-nav" :class="{pinned:navPinned}" :aria-label="t('research.nav.label')">
   <template v-if="snapshot?.report">
-   <button v-if="reportSummary" type="button" class="phase-nav-chip phase-nav-report" :class="{active:navActive==='report-summary'}" @click="jumpToSection('report-summary')">
+   <button v-if="reportSummary" type="button" class="phase-nav-chip phase-nav-report" :class="{active:navActive==='report-summary'}" :aria-current="navActive==='report-summary'?'location':undefined" @click="jumpToSection('report-summary')">
     {{t('research.report.summary')}}
    </button>
-   <button type="button" class="phase-nav-chip phase-nav-report" :class="{active:navActive==='report-conclusion'}" @click="jumpToSection('report-conclusion')">
+   <button type="button" class="phase-nav-chip phase-nav-report" :class="{active:navActive==='report-conclusion'}" :aria-current="navActive==='report-conclusion'?'location':undefined" @click="jumpToSection('report-conclusion')">
     {{t('research.report.full')}}
    </button>
    <span v-if="nav.length" class="nav-sep" aria-hidden="true"></span>
   </template>
-  <button v-for="item in nav" :key="item.id" type="button" class="phase-nav-chip" :class="{active:navActive===item.id}" :data-state="item.status" @click="jumpToSection(item.id)">
-   <span class="nav-dot"></span>{{item.label}}
-  </button>
+  <div class="phase-picker-links">
+   <button v-for="item in nav" :key="item.id" type="button" class="phase-nav-chip" :class="{active:navActive===item.id}" :aria-current="navActive===item.id?'location':undefined" :disabled="item.status==='pending'&&!snapshot?.report" :data-state="item.status" @click="jumpToSection(item.id)">
+    <span class="nav-dot"></span>{{item.label}}
+   </button>
+  </div>
+  <select v-if="nav.length" class="phase-picker-compact" :aria-label="t('research.progress.chooseStage')" :value="nav.some(item=>item.id===navActive)?navActive:''" @change="jumpSelect">
+   <option disabled value="">{{t('research.progress.chooseStage')}}</option>
+   <option v-for="item in nav" :key="item.id" :value="item.id" :disabled="item.status==='pending'&&!snapshot?.report">{{item.label}}</option>
+  </select>
  </nav>
  <header v-if="!snapshot?.report" class="research-head">
   <ModeIcon :mode="mode" class="research-mode-icon" />
   <h2>{{modeLabel}}<span class="tag-mock">{{t('research.experimentTag')}}</span></h2>
-  <span class="chip" :data-state="chipState"><span class="dot"></span>{{runStates[status]||status}}</span>
+  <div class="research-progress" role="status">
+   <span class="chip" :data-state="chipState"><span class="dot"></span>{{liveProgressLabel}}</span>
+   <span v-if="progress.total" data-testid="research-progress">{{t(mode==='jury'?'research.progress.jury':'research.progress.debate',{done:progress.done,total:progress.total})}}<template v-if="progress.skipped"> · {{t('research.progress.skipped',{count:progress.skipped})}}</template></span>
+   <span v-if="!online">{{t('research.progress.offline')}}</span>
+   <span v-else-if="snapshot&&runActive&&connected===false&&!authExpired">{{t('research.progress.reconnecting')}}</span>
+  </div>
   <a class="text-btn" :href="`/api/v1/runs/${runId}/research/export`" download>{{t('research.download')}}</a>
  </header>
+ <div v-if="loadFailure" class="research-load-error" role="alert">
+  <span>{{loadFailure}}</span><button v-if="!authExpired" type="button" class="text-btn" @click="feed.refresh()">{{t('research.reload')}}</button>
+ </div>
  <p v-if="error" class="error-text" role="alert">{{error}}</p>
  <p v-if="(failure||snapshot?.failure?.message)&&['failed','waiting_input'].includes(status)" class="notice-line" role="alert">{{t('research.incomplete',{message:snapshot?.failure?.message||failure||''})}}</p>
- <p v-else-if="!snapshot&&!error" class="research-note" role="status">{{t('research.loading')}}</p>
+ <p v-else-if="!snapshot&&!error&&!loadFailure" class="research-note" role="status">{{t('research.loading')}}</p>
  <p v-if="snapshot?.sourceRunId" class="research-source-line" data-testid="research-source"><span>{{t('research.review.sourceLabel')}}</span><button type="button" class="text-btn" :disabled="busy" @click="emit('open-source',snapshot!.sourceRunId!)">{{t('research.review.openSource')}}</button></p>
- <section v-if="snapshot?.report" class="research-report-card">
+ <section v-if="snapshot?.report" class="research-report-card" :data-phase-id="reportSummary?undefined:'report-summary'">
   <header class="report-heading">
    <div><h3 data-testid="research-outcome">{{outcome||t('research.report.title')}}</h3><span v-if="snapshot.report.execution==='early_summary'" class="tag-mock">{{t('research.report.early')}}</span></div>
    <div class="report-heading-actions"><CopyMessageButton v-if="reportCopyText" :copied="reportCopied" :label="t('research.report.copy')" data-testid="report-copy" @copy="copyReport" /><a class="text-btn" :href="`/api/v1/runs/${runId}/research/export`" download>{{t('research.download')}}</a></div>
@@ -291,8 +316,30 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
   <p v-if="snapshot.report.evidenceStatus==='insufficient'" class="report-warn">{{t('research.report.insufficient')}}</p>
   <p v-if="snapshot.protocol?.subject" class="report-note">{{t('research.report.subject',{title:snapshot.protocol.subject.title})}}</p>
   <div v-if="reportSummary" class="report-summary" data-phase-id="report-summary"><span class="summary-label">{{t('research.report.summary')}}</span><div class="report-summary-text"><MarkdownText :text="withRecordLinks(reportSummary)" /></div></div>
-  <details v-if="reportSummary" open class="report-full" data-testid="report-full" data-phase-id="report-conclusion"><summary><span class="report-full-title">{{t('research.report.full')}}</span><UiIcon class="report-full-chevron" name="chevron-down" :size="14" /></summary><div class="report-full-body report-text"><MarkdownText :text="withRecordLinks(snapshot.report.text)" /></div></details>
-  <div v-else class="report-full-body report-text" data-phase-id="report-conclusion"><MarkdownText :text="withRecordLinks(snapshot.report.text)" /></div>
+  <div v-if="snapshot.report.blockingItems?.length||snapshot.report.nextSteps?.length" class="report-critical">
+  <div v-if="snapshot.report.blockingItems?.length" class="report-blocking">
+   <span class="decision-chip-label">{{t('research.report.blocking')}}</span>
+   <details v-for="(item,index) in snapshot.report.blockingItems" :key="index" class="tool-card" data-testid="report-blocker">
+    <summary>{{item.reason}}<UiIcon class="tool-chevron" name="chevron-right" :size="14" /></summary>
+    <div class="tool-card-content blocker-reviews">
+     <p v-if="criterionText(item.criterionId)"><strong>{{t('research.report.blockerCriterion')}}</strong> {{criterionText(item.criterionId)}}</p>
+     <div v-for="review in criterionReviews.get(item.criterionId)||[]" :key="review.phaseId" class="blocker-review">
+      <p><strong>{{review.label}}</strong> · {{criterionStates[review.evaluation.status]}}</p>
+      <p>{{review.evaluation.reason}}</p>
+      <blockquote v-for="(citation,citationIndex) in review.evaluation.evidence||[]" :key="citationIndex">
+       {{citation.quote}}
+       <button type="button" class="cite-locate" :disabled="!sourceTitle(citation.sourceId)" @click="scrollToAnchor(citation.sourceId,'record')">{{sourceTitle(citation.sourceId)||t('research.claims.sourceMissing')}}</button>
+      </blockquote>
+     </div>
+     <p v-if="!criterionReviews.get(item.criterionId)?.length" class="report-note">{{t('research.report.blockerNoReviews')}}</p>
+    </div>
+   </details>
+  </div>
+  <div v-if="snapshot.report.nextSteps?.length" class="report-next-steps">
+   <span class="decision-chip-label">{{t('research.report.nextSteps')}}</span>
+   <ol><li v-for="(step,index) in snapshot.report.nextSteps" :key="index">{{step}}</li></ol>
+  </div>
+  </div>
   <!-- v2辩论：冻结命题与候选；处置指向候选并绑定决定性依据主张 -->
   <div v-if="snapshot.report.decision?.required" class="report-decision" data-testid="report-decision">
    <span class="decision-chip-label">{{t('research.report.decision')}}</span>
@@ -326,28 +373,10 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
     <span class="criterion-counts">{{criterionStates.satisfied}} {{criterion.satisfied}} · {{criterionStates.unmet}} {{criterion.unmet}} · {{criterionStates.insufficient}} {{criterion.insufficient}}</span>
    </div>
   </div>
-  <div v-if="snapshot.report.blockingItems?.length" class="report-blocking">
-   <span class="decision-chip-label">{{t('research.report.blocking')}}</span>
-   <details v-for="(item,index) in snapshot.report.blockingItems" :key="index" class="tool-card" data-testid="report-blocker">
-    <summary>{{item.reason}}<UiIcon class="tool-chevron" name="chevron-right" :size="14" /></summary>
-    <div class="tool-card-content blocker-reviews">
-     <p v-if="criterionText(item.criterionId)"><strong>{{t('research.report.blockerCriterion')}}</strong> {{criterionText(item.criterionId)}}</p>
-     <div v-for="review in criterionReviews.get(item.criterionId)||[]" :key="review.phaseId" class="blocker-review">
-      <p><strong>{{review.label}}</strong> · {{criterionStates[review.evaluation.status]}}</p>
-      <p>{{review.evaluation.reason}}</p>
-      <blockquote v-for="(citation,citationIndex) in review.evaluation.evidence||[]" :key="citationIndex">
-       {{citation.quote}}
-       <button type="button" class="cite-locate" :disabled="!sourceTitle(citation.sourceId)" @click="scrollToAnchor(citation.sourceId,'record')">{{sourceTitle(citation.sourceId)||t('research.claims.sourceMissing')}}</button>
-      </blockquote>
-     </div>
-     <p v-if="!criterionReviews.get(item.criterionId)?.length" class="report-note">{{t('research.report.blockerNoReviews')}}</p>
-    </div>
-   </details>
-  </div>
-  <div v-if="snapshot.report.nextSteps?.length" class="report-next-steps">
-   <span class="decision-chip-label">{{t('research.report.nextSteps')}}</span>
-   <ol><li v-for="(step,index) in snapshot.report.nextSteps" :key="index">{{step}}</li></ol>
-  </div>
+  <details class="report-full" data-testid="report-full" data-phase-id="report-conclusion" :open="reportTextOpen" @toggle="reportTextOpen=($event.target as HTMLDetailsElement).open">
+   <summary><span class="report-full-title">{{t('research.report.full')}}</span><UiIcon class="report-full-chevron" name="chevron-down" :size="14" /></summary>
+   <div v-if="reportTextOpen" class="report-full-body report-text"><MarkdownText :text="withRecordLinks(snapshot.report.text)" /></div>
+  </details>
   <!-- 用户异议与逐条回应：目标主张可定位；回应保留回应人 -->
   <div v-if="snapshot.report.objections?.length" class="report-objections" data-testid="report-objections">
    <span class="decision-chip-label">{{t('research.objection.title')}}</span>
@@ -377,13 +406,16 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
  <template v-if="!snapshot?.report">
   <p class="research-note">{{t('research.batchNote')}}</p>
   <div v-if="objective" class="research-objective"><span class="obj-label">{{t('research.objective')}}</span><div class="obj-text">{{objective}}</div></div>
-  <div v-if="mode==='debate'&&runActive||['failed','cancelled','waiting_input'].includes(status)" class="research-actions">
-   <button v-if="mode==='debate'&&['created','running'].includes(status)" class="btn" :disabled="busy||actionBusy" @click="summarize">{{t('research.summarize')}}</button>
+  <div v-if="canSummarize||['failed','cancelled','waiting_input'].includes(status)" class="research-actions">
+   <button v-if="canSummarize" class="btn" :disabled="busy||actionBusy" @click="summarize">{{t('research.summarize')}}</button>
    <button v-if="['failed','cancelled','waiting_input'].includes(status)" class="btn" :disabled="busy" @click="emit('retry')">{{t('research.retry')}}</button>
    <button v-if="status==='waiting_input'" class="btn" @click="emit('settings')">{{t('research.checkModel')}}</button>
   </div>
  </template>
- <section v-for="phase in snapshot?.phases||[]" :key="phase.id" class="research-turn" :data-phase-id="phase.id" :class="{flash:flash===phase.id}">
+ <component :is="snapshot?.report?'details':'div'" v-if="visiblePhases.length" class="research-stage-history" :class="{'tool-card':!!snapshot?.report}">
+ <summary v-if="snapshot?.report">{{t('research.report.stageHistory',{count:visiblePhases.length})}}<UiIcon class="tool-chevron" name="chevron-right" :size="14" /></summary>
+ <div class="research-stage-list">
+ <section v-for="phase in visiblePhases" :key="phase.id" class="research-turn" :data-phase-id="phase.id" :class="{flash:flash===phase.id}">
   <header class="turn-speaker">
    <span class="speaker-dot" :data-state="phase.status"></span>
    <span class="speaker-name">{{roleLabel(phase.label)}}</span>
@@ -470,6 +502,8 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
    </div>
   </details>
  </section>
+ </div>
+ </component>
  <details v-if="snapshot?.records.length" class="tool-card research-records">
   <summary>{{t('research.records.title',{count:snapshot.records.length})}}<UiIcon class="tool-chevron" name="chevron-right" :size="14" /></summary>
   <div class="tool-card-content">
@@ -514,8 +548,21 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
 .research-objective .obj-text{padding:10px 16px;border-radius:18px;background:light-dark(#e8f3ff,#213247);color:light-dark(#163354,#e0edff);white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-ui-base);line-height:1.6}
 /* 阶段导航：横向可点chip，点击滚动到对应发言卡；滚过原位后吸顶悬浮（毛玻璃，吸顶后加发丝线），
    当前停留的胶囊以颜色深浅标识（提亮+填充），执行状态仍由圆点表达。 */
-.phase-nav{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 0;margin:-8px 0 2px;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(16px) saturate(1.35);border-bottom:1px solid transparent}
+.phase-nav{position:sticky;top:0;z-index:6;display:flex;min-width:0;align-items:center;gap:6px;padding:8px 0;margin:-8px 0 2px;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(16px) saturate(1.35);border-bottom:1px solid transparent}
 .phase-nav.pinned{border-bottom-color:var(--border)}
+.phase-picker-links{display:flex;align-items:center;gap:6px;min-width:0;overflow-x:auto;padding:2px}
+.phase-picker-compact{display:none;min-width:0;max-width:100%;height:30px;padding:2px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-card);color:var(--fg)}
+.phase-nav-chip{flex:none}
+.phase-nav-chip:disabled{opacity:.55;cursor:default}
+@container conversation (max-width:800px){.phase-picker-links{display:none}.phase-picker-compact{display:block}}
+.research-progress{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--fg-subtle);font-size:var(--text-ui-sm)}
+.research-stage-list{display:flex;flex-direction:column;gap:16px}
+.research-stage-history[open]>.research-stage-list{padding:12px}
+.research-load-error{display:flex;align-items:baseline;gap:8px;color:var(--danger)}
+.report-critical{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px}
+.report-blocking,.report-next-steps{min-width:0;padding:10px 12px;border-radius:8px;background:var(--bg-input)}
+.report-blocking{border-left:2px solid var(--warning)}
+.report-next-steps{border-left:2px solid var(--color-icon-blue,#508de0)}
 .phase-nav-chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--border);border-radius:999px;background:var(--bg-card);font-size:var(--text-ui-sm);color:var(--fg-subtle);cursor:pointer;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;transition:border-color .15s,background-color .15s,color .15s}
 .phase-nav-chip:hover{color:var(--fg);border-color:var(--border-hover)}
 .phase-nav-chip.active{color:var(--fg);border-color:var(--border-hover);background:var(--hover);font-weight:500}
@@ -621,6 +668,7 @@ watch(()=>[props.runId,props.status],()=>{void load();});onMounted(load);onBefor
 /* 阶段=对话轮：发言者标签沿用 .assistant-label 观感，状态点对齐全站惯例（执行中绿呼吸/已提交蓝/失败红/未开始灰）。 */
 .research-turn{display:flex;flex-direction:column;gap:8px;border-radius:var(--radius-s)}
 .research-turn.flash,.record-item.flash,.claim.flash{animation:locate-flash 1.6s ease-out}
+:global([data-reduce-motion=true] .research-turn.flash),:global([data-reduce-motion=true] .record-item.flash),:global([data-reduce-motion=true] .claim.flash){animation:none;background:var(--selected)}
 @media(prefers-reduced-motion:reduce){.research-turn.flash,.record-item.flash,.claim.flash{animation:none;background:var(--selected)}}
 @keyframes locate-flash{0%,40%{background:var(--hover)}100%{background:transparent}}
 .turn-speaker{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:500;min-width:0}

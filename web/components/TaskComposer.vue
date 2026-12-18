@@ -43,6 +43,7 @@ const props = defineProps<{
   mode: WorkMode;
   /** 真实执行链前置条件不满足时禁用发送（无项目/授权/模型绑定） */
   submitDisabled?: boolean;
+  researchDraftHint?:string;
   /** 存在运行中的真实Run：Enter提交=补充注入 */
   liveSession?: boolean;
   /** 块E2：已上传附件（App侧持有，提交成功才清空，失败保留可重试） */
@@ -411,6 +412,8 @@ const sendDisabledReason = computed(() => {
   return '';
 });
 const sendDisabled = computed(() => !!sendDisabledReason.value);
+const researchStart=computed(()=>props.newTask&&props.mode!=='ordinary'?t(props.mode==='jury'?'research.setup.startJury':'research.setup.startDebate'):'');
+const inputPlaceholder=computed(()=>props.liveSession&&props.mode!=='ordinary'?t('research.setup.supplement'):modeInfo(props.mode).placeholder);
 
 async function resize() {
   await nextTick();
@@ -464,8 +467,8 @@ const caption = computed(() => {
       <textarea
         ref="box"
         :value="props.objective"
-        rows="2"
-        :placeholder="modeInfo(props.mode).placeholder"
+        :rows="researchStart&&props.mode==='jury'?1:2"
+        :placeholder="inputPlaceholder"
         :aria-label="props.liveSession ? t('composer.inputAriaSteer') : t('composer.inputAriaGoal')"
         maxlength="20000"
         @input="onTextareaInput"
@@ -515,13 +518,15 @@ const caption = computed(() => {
             <span>{{ props.stopping ? t('composer.stopping') : t('composer.stopTask') }}</span>
           </button>
           <ControlHintTooltip v-if="liveSession && mode==='ordinary'" :text="sendDisabledReason || t('composer.queueHint')" :focusable="sendDisabled" v-slot="{describedby}"><button class="composer-attach composer-queue" type="button" :disabled="sendDisabled" :aria-label="t('composer.queueAria')" :aria-describedby="describedby" @click="emit('queue')"><UiIcon name="list-end" :size="18" /></button></ControlHintTooltip>
-          <button class="composer-send" type="button" :disabled="sendDisabled" :aria-label="props.liveSession ? t('composer.sendSteer') : t('composer.startTask')" :title="props.liveSession ? t('composer.sendSteer') : (realMode ? t('composer.sendTask') : t('composer.sendAfterModel'))" @click="submit">
-            <UiIcon name="arrow-up" :size="16" />
+          <button class="composer-send" :class="{'research-start-button':!!researchStart}" type="button" :disabled="sendDisabled" :aria-describedby="researchStart?'research-submit-hint':undefined" :aria-label="researchStart||(props.liveSession ? t('composer.sendSteer') : t('composer.startTask'))" :title="props.liveSession ? t('composer.sendSteer') : (realMode ? t('composer.sendTask') : t('composer.sendAfterModel'))" @click="submit">
+            <span v-if="researchStart">{{researchStart}}</span>
+            <UiIcon v-else name="arrow-up" :size="16" />
           </button>
         </div>
       </div>
     </div>
     <div v-if="$slots.dock" class="composer-dock"><slot name="dock" /></div>
+    <p v-else-if="researchStart" id="research-submit-hint" class="composer-caption" aria-live="polite">{{researchDraftHint}}</p>
     <p v-else class="composer-caption">{{ caption }}</p>
   </div>
 </template>
@@ -537,6 +542,7 @@ const caption = computed(() => {
 .composer-model-picker { flex: 0 1 auto; min-width: 28px; max-width: 240px; }
 .composer-project-picker { flex: 0 1 auto; min-width: 28px; max-width: 180px; }
 .composer-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.composer-send.research-start-button{width:auto;white-space:nowrap;padding:0 12px;border-radius:8px;font-weight:600;min-height:34px}
 .composer-attach, .composer-send, .composer-stop { box-sizing: border-box; display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 4px; height: 28px; min-height: 28px; margin: 0; padding: 0; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--fg); font: 400 14px/20px var(--font-ui, sans-serif); white-space: nowrap; cursor: pointer; transition: background-color .1s, color .1s; }
 .composer-attach { width: 28px; color: var(--fg-subtle); }
 .composer-queue:disabled { cursor:not-allowed; }

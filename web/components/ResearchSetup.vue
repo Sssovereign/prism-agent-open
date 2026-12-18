@@ -10,7 +10,7 @@ import { v1 } from '../api';
 import {DECISION_CANDIDATES_MAX,DECISION_CANDIDATES_MIN,JURY_CRITERIA_MAX,JURY_CRITERIA_TEMPLATES,appendCriteriaTemplate,normalizeDecision,type ResearchCriterionDraft,type ResearchDecisionDraft} from '../view-model/research';
 import {t} from '../ui/i18n/index';
 export interface ResearchSubjectDraft { title:string;content:string }
-const props=defineProps<{mode:'debate'|'jury';configs:ModelConfigView[];models:Record<string,string>;binding:string;rounds:number;sourceText:string;decision:ResearchDecisionDraft|null;subject:ResearchSubjectDraft|null;criteria:ResearchCriterionDraft[];mcpToolIds:string[];projectId?:string;grantId?:string;objective?:string;reviewObjective?:string|null;revealToken?:number}>();
+const props=defineProps<{mode:'debate'|'jury';configs:ModelConfigView[];models:Record<string,string>;binding:string;rounds:number;sourceText:string;decision:ResearchDecisionDraft|null;subject:ResearchSubjectDraft|null;criteria:ResearchCriterionDraft[];mcpToolIds:string[];projectId?:string;grantId?:string;objective?:string;reviewObjective?:string|null;advancedRevealToken?:number}>();
 const emit=defineEmits<{(e:'update:models',value:Record<string,string>):void;(e:'update:rounds',value:number):void;(e:'update:sourceText',value:string):void;(e:'update:decision',value:ResearchDecisionDraft|null):void;(e:'update:subject',value:ResearchSubjectDraft|null):void;(e:'update:criteria',value:ResearchCriterionDraft[]):void;(e:'update:mcpToolIds',value:string[]):void;(e:'restore-objective'):void;(e:'cancel-review'):void}>();
 const roleLabel=(role:string)=>t(`research.role.${role}`);
 const actors=computed(()=>props.mode==='debate'?['pro','con','host']:['juror1','juror2','juror3','aggregate']);
@@ -93,16 +93,12 @@ const criteriaFilledCount=computed(()=>props.criteria.filter(c=>c.text.trim()).l
 const criteriaMustHaveCount=computed(()=>props.criteria.filter(c=>c.text.trim()&&c.mustHave).length);
 const criteriaReady=computed(()=>criteriaFilledCount.value>0);
 const subjectReady=computed(()=>!!props.subject&&props.subject.title.trim().length>0&&props.subject.content.trim().length>0);
-const modeTitle=computed(()=>props.mode==='debate'?'辩论分析配置':'独立评审配置');
-const modeSubtitle=computed(()=>props.mode==='debate'?'正反多轮质询 · 综合取舍建议':'背靠背按标准核查 · 程序计票裁决');
+const modeTitle=computed(()=>t(props.mode==='debate'?'research.setup.debate':'research.setup.jury'));
+const modeSubtitle=computed(()=>t(props.mode==='debate'?'research.setup.debateHint':'research.setup.juryHint'));
 function candidateBadge(index:number){return String.fromCharCode(65+index);}
-// 默认展开，让模型/资料区一目了然；用户折叠/展开后记住选择（prism- 前缀 localStorage 惯例）。
-const OPEN_KEY='prism-research-setup-open';
-const open=ref((()=>{try{return localStorage.getItem(OPEN_KEY)!=='0';}catch{return true;}})());
-watch(open,v=>{try{localStorage.setItem(OPEN_KEY,v?'1':'0');}catch{}});
-// 复核或提交校验失败时强制展开，避免折叠状态下看不到评审标准。
-watch(()=>props.revealToken,(value,previous)=>{if(value&&value!==previous)open.value=true;});
-onMounted(()=>{if(props.reviewObjective)open.value=true;});
+const advancedOpen=ref(false);
+// 只在从会话导入参考资料时展开。独立的高级折叠不卸载输入，不会丢失草稿。
+watch(()=>props.advancedRevealToken,(value,previous)=>{if(value&&value!==previous)advancedOpen.value=true;});
 const objectiveChanged=computed(()=>!!props.reviewObjective&&(props.objective??'').trim()!==props.reviewObjective.trim());
 const summary=computed(()=>{
   const overridden=actors.value.filter(a=>props.models[a]).length;
@@ -116,27 +112,19 @@ const summary=computed(()=>{
 </script>
 <template>
 <section class="research-setup" :data-mode="mode" data-testid="research-setup">
-  <button type="button" class="setup-head" :aria-expanded="open" @click="open=!open">
+  <header class="setup-head">
     <span class="setup-mode-badge"><ModeIcon :mode="mode" class="setup-mode-icon" /></span>
-    <span class="setup-head-copy">
-      <span class="setup-title-row">
-        <span class="setup-title">{{modeTitle}}</span>
-        <span class="tag-mock">试验版</span>
-      </span>
-      <span v-if="open" class="setup-subtitle">{{modeSubtitle}}</span>
-    </span>
-    <span v-if="!open" class="setup-summary">{{summary}}</span>
-    <UiIcon name="chevron-down" :size="14" class="setup-chevron" :class="{open}" />
-  </button>
+    <div class="setup-head-copy">
+      <h2 class="setup-title">{{modeTitle}}</h2>
+      <p class="setup-subtitle">{{modeSubtitle}}</p>
+    </div>
+  </header>
   <div v-if="mode==='jury'&&reviewObjective" class="review-banner" :data-state="objectiveChanged?'changed':'ok'" data-testid="review-banner">
     <span class="review-banner-text">正在复核：{{reviewObjective.slice(0,80)}}{{reviewObjective.length>80?'…':''}}</span>
     <span class="review-banner-note">{{objectiveChanged?'议题已改动，复核须与原研究议题一致':'议题须与原研究保持一致'}}</span>
     <button v-if="objectiveChanged" type="button" class="text-btn" @click="emit('restore-objective')">恢复原议题</button>
     <button type="button" class="text-btn" @click="emit('cancel-review')">取消复核</button>
   </div>
-  <Transition name="setup-expand" @before-enter="el=>el.removeAttribute('inert')" @before-leave="el=>el.setAttribute('inert','')">
-  <div v-if="open" class="setup-body-wrap">
-  <div class="setup-body-clip">
   <div class="setup-body">
     <!-- v2评审：两步核心卡片（①被评对象 ②评审标准），独立初判不受既往结论锚定 -->
     <div v-if="mode==='jury'" class="research-jury" data-testid="research-jury">
@@ -219,6 +207,12 @@ const summary=computed(()=>{
         </div>
       </template>
     </div>
+    <details class="setup-advanced" :open="advancedOpen" @toggle="advancedOpen=($event.target as HTMLDetailsElement).open">
+      <summary class="setup-advanced-summary">
+        <strong>{{t('research.setup.advanced')}}</strong><span>{{summary}}</span>
+        <UiIcon name="chevron-down" :size="14" />
+      </summary>
+      <div class="setup-advanced-body">
     <div class="setup-secondary-block">
       <div class="secondary-head">
         <span class="secondary-title">参与角色与模型</span>
@@ -256,35 +250,30 @@ const summary=computed(()=>{
       <textarea :aria-label="mode==='jury'?'参考依据资料':'共同资料'" :value="sourceText" maxlength="20000" :placeholder="mode==='jury'?'粘贴用于核查被评对象的参考资料、数据或规范原文（非被评对象本身）。':'粘贴研究参考资料原文；项目文件可由参与者直接读取，图片请用输入框附件上传。'" @input="emit('update:sourceText',($event.target as HTMLTextAreaElement).value)" />
     </div>
     <p class="setup-note">网页读取可直接使用，关键词搜索需在设置中配置搜索服务；无引证的结论会标明证据不足。</p>
+      </div>
+    </details>
   </div>
-  </div>
-  </div>
-  </Transition>
 </section>
 </template>
 <style scoped>
-/* 发起前研究设置卡：与输入框并成一个气泡——上圆下平，底边框兼作与输入区的分隔线；顶边圆角随输入框 squircle 约定。 */
-.research-setup{width:var(--conversation-content-width);margin:0 auto;border:.5px solid var(--border);border-radius:16px 16px 0 0;background:var(--bg-input);overflow:hidden;transition:border-color .15s}
-@supports (corner-shape: squircle){.research-setup{corner-shape:squircle;border-radius:32px 32px 0 0}}
-.setup-head{display:flex;align-items:center;gap:10px;width:100%;min-height:48px;padding:10px 14px;border:0;background:none;color:var(--fg);text-align:left;cursor:pointer;transition:background-color .15s}
-.setup-head:hover{background:color-mix(in srgb,var(--fg) 3%,transparent)}
+/* 必填内容留在一个从顶部开始的滚动区，高级配置次级；提交区在此表单外固定。 */
+.research-setup{width:var(--conversation-content-width);margin:0 auto;background:var(--bg);color:var(--fg)}
+.setup-head{display:flex;align-items:center;gap:12px;min-height:52px;margin:0 0 12px;padding:0}
+.setup-advanced{border:1px solid var(--border);border-radius:10px;background:var(--bg-card)}
+.setup-advanced-summary{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:9px 12px;cursor:pointer;list-style:none}
+.setup-advanced-summary::-webkit-details-marker{display:none}
+.setup-advanced-summary span{flex:1;min-width:110px;font-size:var(--text-ui-sm);color:var(--fg-subtle)}
+.setup-advanced-summary svg{flex:none}
+.setup-advanced[open] .setup-advanced-summary svg{transform:rotate(180deg)}
+.setup-advanced-body{display:grid;gap:10px;padding:0 12px 12px}
 .setup-mode-badge{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;border-radius:8px;background:color-mix(in srgb,var(--fg) 6%,transparent);color:var(--fg-subtle)}
 .research-setup[data-mode="debate"] .setup-mode-badge{background:color-mix(in srgb,var(--color-icon-blue,#508de0) 14%,transparent);color:var(--color-icon-blue,#508de0)}
 .research-setup[data-mode="jury"] .setup-mode-badge{background:color-mix(in srgb,var(--success,#22c55e) 14%,transparent);color:var(--success,#22c55e)}
 .setup-mode-icon{flex:none}
 .setup-head-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
-.setup-title-row{display:flex;align-items:center;gap:8px}
-.setup-title{font-size:var(--text-ui-base);font-weight:600;letter-spacing:-.01em}
-.setup-subtitle{font-size:var(--text-ui-xs);color:var(--fg-subtlest);line-height:1.4}
-.setup-summary{margin-left:auto;color:var(--fg-subtlest);font-size:var(--text-ui-sm);max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.setup-chevron{margin-left:auto;flex:none;color:var(--fg-subtlest);transition:transform .24s cubic-bezier(.2,.8,.2,1)}
-.setup-summary+.setup-chevron{margin-left:8px}
-.setup-chevron.open{transform:rotate(180deg)}
-/* 用内容实际高度伸缩，支持窄屏换行与资料输入框拖高；离场期间禁用内部焦点。 */
-.setup-body-wrap{display:grid;grid-template-rows:1fr;opacity:1;transition:grid-template-rows .24s cubic-bezier(.2,.8,.2,1),opacity .18s ease}
-.setup-body-clip{min-height:0;overflow:hidden}
-.setup-expand-enter-from,.setup-expand-leave-to{grid-template-rows:0fr;opacity:0}
-.setup-body{display:flex;flex-direction:column;gap:12px;padding:4px 14px 14px;border-top:.5px solid color-mix(in srgb,var(--border) 65%,transparent)}
+.setup-title{margin:0;font-size:clamp(18px,2.3vw,24px);font-weight:600;letter-spacing:-.01em}
+.setup-subtitle{margin:0;font-size:var(--text-ui-sm);color:var(--fg-subtle);line-height:1.4}
+.setup-body{display:grid;gap:10px;padding:0 0 16px}
 .setup-note{margin:0;color:var(--fg-subtlest);font-size:var(--text-ui-xs);line-height:1.6}
 .setup-callout{margin:0;padding:7px 10px;border-radius:8px;background:color-mix(in srgb,var(--color-icon-blue,#508de0) 9%,transparent);border:1px solid color-mix(in srgb,var(--color-icon-blue,#508de0) 20%,transparent);color:var(--fg-subtle);font-size:var(--text-ui-xs);line-height:1.55}
 .review-banner{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:8px 14px;border-top:.5px solid var(--border);background:color-mix(in srgb,var(--color-icon-blue,#508de0) 6%,transparent);font-size:var(--text-ui-sm);color:var(--fg-subtle)}
@@ -317,7 +306,7 @@ const summary=computed(()=>{
 .decision-field{display:flex;flex-direction:column;gap:5px;min-width:0}
 .decision-field>span{font-size:var(--text-ui-xs);color:var(--fg-subtle);font-weight:500}
 .decision-field input[type="text"],.decision-field textarea{width:100%;min-width:0;border:1px solid var(--border);border-radius:8px;background:var(--bg-input);color:var(--fg);padding:8px 10px;font-size:var(--text-ui-sm);line-height:1.5;transition:border-color .15s,box-shadow .15s}
-.decision-field textarea{min-height:92px;resize:vertical}
+.decision-field textarea{min-height:74px;resize:vertical}
 .decision-field input:focus,.decision-field textarea:focus{outline:none;border-color:var(--border-hover);box-shadow:0 0 0 2px color-mix(in srgb,var(--color-icon-blue,#508de0) 14%,transparent)}
 .decision-field input::placeholder,.decision-field textarea::placeholder{color:var(--fg-subtlest)}
 .decision-candidates{display:flex;flex-direction:column;gap:7px}
@@ -341,7 +330,7 @@ const summary=computed(()=>{
 .secondary-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .secondary-title{font-size:var(--text-ui-xs);font-weight:600;color:var(--fg-subtle)}
 .secondary-hint{font-size:11px;color:var(--fg-subtlest)}
-.research-models{display:grid;grid-template-columns:repeat(auto-fit,minmax(144px,1fr));gap:8px}
+.research-models{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(144px,100%),1fr));gap:8px}
 .research-models label{display:flex;flex-direction:column;gap:4px;min-width:0}
 .research-models label>span{font-size:var(--text-ui-xs);color:var(--fg-subtlest)}
 .research-capabilities{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--border) 65%,transparent);border-radius:10px;background:color-mix(in srgb,var(--bg-card) 60%,transparent)}
@@ -358,6 +347,4 @@ const summary=computed(()=>{
 .research-source textarea{width:100%;min-width:0;min-height:60px;resize:vertical;border:1px solid var(--border);border-radius:8px;background:var(--bg-input);color:var(--fg);padding:8px 10px;font-size:var(--text-ui-sm);line-height:1.5;transition:border-color .15s,box-shadow .15s}
 .research-source textarea::placeholder{color:var(--fg-subtlest)}
 .research-source textarea:focus{outline:none;border-color:var(--border-hover);box-shadow:0 0 0 2px color-mix(in srgb,var(--color-icon-blue,#508de0) 14%,transparent)}
-:global([data-reduce-motion=true]) .setup-body-wrap,:global([data-reduce-motion=true]) .setup-chevron{transition:none}
-@media(prefers-reduced-motion:reduce){.setup-body-wrap,.setup-chevron{transition:none}}
 </style>

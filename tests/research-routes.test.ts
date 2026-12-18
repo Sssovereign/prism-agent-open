@@ -261,3 +261,78 @@ test('research API: 研究会话续聊与执行交接——运行中冲突、结
  assert.equal((await h.fx.app.inject({method:'POST',url:`/api/v1/projects/${h.pid}/runs`,headers:h.headers,payload:{...ordinaryPayload,objective:'交接执行',researchHandoff:{sourceRunId:ordinaryId,items:['a']}}})).statusCode,400);
  assert.equal((await h.fx.app.inject({method:'POST',url:`/api/v1/projects/${h.pid}/runs`,headers:h.headers,payload:{...ordinaryPayload,objective:'交接执行',researchHandoff:{sourceRunId:runId,items:[]}}})).statusCode,400);
 });
+
+test('research API: 错误的资料、异议和工具清单返回 400，不遗留研究，修正后可重试',async t=>{
+ const h=await fixture(t),url='/api/v1/projects/'+h.pid+'/research';
+ const cases=[{sources:h.payload.sources[0]},{sourceFiles:{relativePath:'note.txt'}},{objections:[null]},{objections:{}},{methods:[42]},{mcpToolIds:'tool'}];
+ const results=[];
+ for(const extra of cases){
+  const response=await h.fx.app.inject({method:'POST',url,headers:h.headers,payload:{...h.payload,...extra}});
+  results.push([response.statusCode,response.json().error?.code]);
+ }
+ assert.deepEqual(results,cases.map(()=>[400,'VALIDATION_FAILED']));
+ assert.equal(h.fx.db.db.prepare('SELECT COUNT(*) n FROM research_runs').get()!.n,0);
+ assert.equal((await h.create()).statusCode,201);
+});
+
+test('research API: 共同资料长行、跨段表情、长标题和合法替换字符完整导入',async t=>{
+ const h=await fixture(t),url='/api/v1/projects/'+h.pid+'/research';
+ const grantId=String(h.fx.db.db.prepare('SELECT id FROM workspace_grants WHERE project_id=?').get(h.pid)!.id);
+ const submit=(relativePath:string)=>h.fx.app.inject({method:'POST',url,headers:h.headers,payload:{...h.payload,sources:[],sourceFiles:[{grantId,relativePath}]}});
+ writeFileSync(join(h.dir,'blank-tail.txt'),'🎨'+' '.repeat(19_999));
+ const invalid=await submit('blank-tail.txt');
+ assert.equal(invalid.statusCode,400);
+ assert.match(invalid.json().error.message,/纯空白段/);
+ assert.equal(h.fx.db.db.prepare('SELECT COUNT(*) n FROM research_runs').get()!.n,0);
+ const cases=[
+  ['edge.txt','甲'.repeat(20_000)+'\n第二行'],
+  ['trailing.txt','a'.repeat(20_000)+'\n'],
+  ['trailing-emoji.txt','a'.repeat(19_998)+'🎨\n'],
+  ['emoji.txt','a'.repeat(19_999)+'🎨句末'],
+  ['a'.repeat(196)+'.txt','a'.repeat(20_001)],
+  ['literal.txt','文字内的 \uFFFD 是合法字符'],
+ ] as const;
+ for(const [relativePath,text] of cases){
+  writeFileSync(join(h.dir,relativePath),text);
+  const created=await submit(relativePath);
+  assert.equal(created.statusCode,201,relativePath+': '+created.body);
+  const loaded=await h.fx.app.inject({url:'/api/v1/runs/'+created.json().data.runId+'/research',headers:h.headers});
+  assert.equal(loaded.statusCode,200);
+  const sources=(loaded.json().data.records as Array<{kind:string;title:string;content:string}>).filter(x=>x.kind==='source');
+  assert.equal(sources.length,text.length>20_000?2:1);
+  assert.ok(sources.every(s=>s.title.length<=200 && s.content.length<=20_000 && Buffer.from(s.content).toString()===s.content));
+  if(sources.length>1)assert.deepEqual(sources.map(s=>s.title.slice(-6)).sort(),[' (1/2)',' (2/2)']);
+  assert.equal(sources.sort((a,b)=>a.title.localeCompare(b.title)).map(s=>s.content).join('')===text,true,relativePath);
+ }
+});
+
+test('research API: conditional snapshot authenticates first, stable 304, changed view 200',async t=>{
+ const h=await fixture(t),created=await h.create(),runId=created.json().data.runId,url='/api/v1/runs/'+runId+'/research';
+ const first=await h.fx.app.inject({url,headers:h.headers}),etag=first.headers.etag as string;
+ assert.equal(first.statusCode,200);assert.match(etag,/^W\/"[a-f0-9]{64}"$/);
+ assert.equal(first.headers['cache-control'],'private, no-store');
+ const headers={...h.headers,'if-none-match':etag};
+ const same=await h.fx.app.inject({url,headers});
+ assert.equal(same.statusCode,304);assert.equal(same.body,'');assert.equal(same.headers.etag,etag);
+ assert.equal((await h.fx.app.inject({url,headers:{'if-none-match':etag}})).statusCode,401);
+ const different=await h.fx.app.inject({method:'POST',url:'/api/v1/auth/register',payload:{username:'review-other',password:'SyntheticOther!',confirmation:'SyntheticOther!'}});
+ assert.equal(different.statusCode,201);
+ assert.equal((await h.fx.app.inject({url,headers:{cookie:String(different.headers['set-cookie']).split(';')[0]!,'if-none-match':etag}})).statusCode,404);
+ const attempt=h.fx.db.db.prepare("SELECT a.id FROM attempts a JOIN phase_tasks pt ON pt.id=a.phase_task_id WHERE pt.run_id=? AND a.status='running'").get(runId)!;
+ h.fx.supervisor.research.complete(String(attempt.id),JSON.stringify({text:'锁定初判',claims:[],limitations:['合成用例'],verdict:'insufficient',criterionEvaluations:[{criterionId:'s1',status:'insufficient',reason:'只使用合成材料'}]}));
+ const changed=await h.fx.app.inject({url,headers});
+ assert.equal(changed.statusCode,200,changed.body);
+ assert.notEqual(changed.headers.etag,etag);
+ assert.notEqual(changed.body,first.body);
+});
+
+test('research SSE: model count invalidation sends no audit payload',async t=>{
+ const h=await fixture(t),created=await h.create(),runId=created.json().data.runId;
+ h.fx.supervisor.emit(runId,'model.request.started',{diagnostic:'synthetic private metadata'},'audit');
+ h.fx.db.db.prepare("UPDATE runs SET status='cancelled' WHERE id=?").run(runId);
+ const stream=await h.fx.app.inject({url:'/api/v1/runs/'+runId+'/events/stream',headers:h.headers});
+ assert.equal(stream.statusCode,200);
+ assert.match(stream.body,/"type":"research_changed"/);
+ assert.match(stream.body,/"type":"end"/);
+ assert.doesNotMatch(stream.body,/synthetic private metadata|model.request.started/);
+});

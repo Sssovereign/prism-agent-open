@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, isAbsolute, resolve as resolvePath } from 'node:path';
 import { open, readFile, stat } from 'node:fs/promises';
@@ -236,9 +237,16 @@ function chunkMaterialText(text: string, limit: number): string[] {
   const chunks: string[] = [];
   for (let start = 0; start < text.length;) {
     if (text.length - start <= limit) { chunks.push(text.slice(start)); break; }
-    let end = start + limit;
-    const newline = text.lastIndexOf('\n', end);
-    if (newline > start) end = newline + 1;
+    let end = start + cutChars(text.slice(start), limit).length;
+    // end 是开区间上界；若把该处换行也纳入，切段会比 create 允许的长度多一字符。
+    const newline = text.lastIndexOf('\n', end - 1);
+    if (newline > start && text.slice(start, newline).trim()) end = newline + 1;
+    // 刚好满段后只剩末尾换行/空白时，留一个完整字符带到尾段，保留原文。
+    if (text.length - end < limit && !text.slice(end).trim()) {
+      const line = text.slice(start, end).trimEnd();
+      const prefix = cutChars(line, Math.max(0, line.length - 1));
+      if (prefix.trim()) end = start + prefix.length;
+    }
     chunks.push(text.slice(start, end));
     start = end;
   }
@@ -486,8 +494,10 @@ export class ResearchCoordinator {
    *  授权/越界/软链/excludes与files模块同一套校验；只收UTF-8文本，按20000字符切段，
    *  与粘贴资料共享总份数上限（create复核）。不是模型的工具——模型仍不能按路径读文件。 */
   async expandSourceFiles(projectId: string, userId: string, files: ResearchSourceFileInput[] | undefined): Promise<ResearchSourceInput[]> {
-    if (!files?.length) return [];
-    if (!Array.isArray(files) || files.length > MAX_SOURCE_FILES) throw new ApiError('VALIDATION_FAILED', `引用文件最多${MAX_SOURCE_FILES}个`);
+    if (files === undefined) return [];
+    if (!Array.isArray(files)) throw new ApiError('VALIDATION_FAILED', '引用文件须为列表');
+    if (!files.length) return [];
+    if (files.length > MAX_SOURCE_FILES) throw new ApiError('VALIDATION_FAILED', `引用文件最多${MAX_SOURCE_FILES}个`);
     const project = this.db.db.prepare('SELECT owner_user_id FROM projects WHERE id=?').get(projectId) as {owner_user_id:string}|undefined;
     if (!project || project.owner_user_id !== userId) throw new ApiError('NOT_FOUND', '项目不存在或无权访问');
     const expanded: ResearchSourceInput[] = [], seen = new Set<string>();
@@ -495,7 +505,7 @@ export class ResearchCoordinator {
       if (!file || typeof file.grantId !== 'string' || typeof file.relativePath !== 'string' || !file.relativePath.trim()) throw new ApiError('VALIDATION_FAILED', '引用文件参数无效');
       if (seen.has(`${file.grantId}\n${file.relativePath}`)) continue;
       seen.add(`${file.grantId}\n${file.relativePath}`);
-      const name = basename(file.relativePath).slice(0, 200);
+      const name = cutChars(basename(file.relativePath), 200);
       let text: string;
       try {
         const grant = requireActiveGrant(this.db, projectId, file.grantId);
@@ -507,8 +517,8 @@ export class ResearchCoordinator {
         if (st.size > MAX_SOURCE_FILE_BYTES) throw new ApiError('VALIDATION_FAILED', `引用文件超过512KB上限：${name}`);
         const bytes = await readFile(real);
         if (bytes.includes(0)) throw new ApiError('VALIDATION_FAILED', `暂不支持二进制文件，请粘贴文本内容：${name}`);
+        if (!isUtf8(bytes)) throw new ApiError('VALIDATION_FAILED', `文件不是有效的UTF-8文本：${name}`);
         text = bytes.toString('utf8');
-        if (text.includes('\uFFFD')) throw new ApiError('VALIDATION_FAILED', `文件不是有效的UTF-8文本：${name}`);
         if (!text.trim()) throw new ApiError('VALIDATION_FAILED', `引用文件没有可用的文本内容：${name}`);
       } catch (error) {
         if (error instanceof PathDenied || error instanceof GrantDenied) throw new ApiError('NOT_FOUND', '对象不存在或无权访问');
@@ -517,8 +527,12 @@ export class ResearchCoordinator {
         throw error;
       }
       const chunks = chunkMaterialText(text, SOURCE_CHUNK_LIMIT);
+      if (chunks.some(chunk => !chunk.trim())) throw new ApiError('VALIDATION_FAILED', `引用文件切段后出现纯空白段，请精简连续空白：${name}`);
       if (expanded.length + chunks.length > MAX_TOTAL_SOURCES) throw new ApiError('VALIDATION_FAILED', `资料切段后超过${MAX_TOTAL_SOURCES}份上限，请精简引用文件`);
-      for (const [index, chunk] of chunks.entries()) expanded.push({ title: chunks.length > 1 ? `${name} (${index + 1}/${chunks.length})` : name, content: chunk });
+      for (const [index, chunk] of chunks.entries()) {
+        const suffix = chunks.length > 1 ? ` (${index + 1}/${chunks.length})` : '';
+        expanded.push({ title: cutChars(name, 200 - suffix.length) + suffix, content: chunk });
+      }
     }
     return expanded;
   }
@@ -739,7 +753,7 @@ export class ResearchCoordinator {
     try { bytes=await readFile(isAbsolute(read.path)?read.path:resolvePath(grant.canonical_root,read.path)); } catch { return skip('归档时读取失败'); }
     if(createHash('sha256').update(bytes).digest('hex')!==read.hash)return skip('文件在读取期间发生变化');
     const text=bytes.toString('utf8');
-    if(!text.trim()||text.includes('\uFFFD'))return skip('不是有效的UTF-8文本');
+    if(!text.trim()||!isUtf8(bytes))return skip('不是有效的UTF-8文本');
     const title=cutChars(`${RESEARCH_FILE_SOURCE_PREFIX}${read.path}`,300),contentHash=hash(text);
     return this.db.tx(()=>{
       this.assertActive(attemptId);
@@ -1453,9 +1467,10 @@ export class ResearchCoordinator {
       // 幂等：重复请求不再重复计数与发事件。
       const prior=this.db.db.prepare('SELECT summary_requested FROM research_runs WHERE run_id=?').get(runId) as {summary_requested:number};
       if(prior.summary_requested)return;
+      // 保留开题与当前发言。末场交锋已启动时即使主持仍 pending，也不能把完整报告改成部分完成。
+      const skipped=this.db.db.prepare(`UPDATE phase_tasks SET status='skipped',updated_at=? WHERE run_id=? AND status='pending' AND id IN (SELECT rp.phase_task_id FROM research_phases rp JOIN research_participants p ON p.id=rp.participant_id WHERE rp.run_id=? AND rp.batch IS NULL AND p.role IN ('pro','con'))`).run(now(),runId,runId);
+      if(!skipped.changes)throw new ApiError('RUN_NOT_ACTIVE','没有可跳过的交锋，请等待完整报告');
       this.db.db.prepare('UPDATE research_runs SET summary_requested=1 WHERE run_id=?').run(runId);
-      // Keep both independent openings, finish the current speech, then summarize.
-      this.db.db.prepare(`UPDATE phase_tasks SET status='skipped',updated_at=? WHERE run_id=? AND status='pending' AND id IN (SELECT rp.phase_task_id FROM research_phases rp JOIN research_participants p ON p.id=rp.participant_id WHERE rp.run_id=? AND rp.batch IS NULL AND p.role IN ('pro','con'))`).run(now(),runId,runId);
       this.event(runId,'research.summary.requested',{after:'current-speech-and-opening-barrier'});
     });
   }

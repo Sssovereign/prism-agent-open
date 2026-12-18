@@ -1175,3 +1175,46 @@ test('research: 交锋开场前预估会越过前置额度时自动转提前汇�
  assert.equal(ok.context().phase.role,'pro');
  assert.equal(ok.db.db.prepare("SELECT COUNT(*) n FROM run_events WHERE run_id=? AND type='research.summary.requested'").get(run.runId)!.n,0);
 });
+
+test('research: 末场交锋开始后和主持启动前都不再接受提前汇总',t=>{
+ const h=fixture(t),r=h.createV2();
+ for(let i=0;i<3;i++){h.complete();h.advance(r.runId);}
+ assert.equal(h.context().phase.phase_key,'round_1_con');
+ const reject=()=>{
+  assert.throws(()=>h.kernel.requestSummary(r.runId),/没有可跳过的交锋/);
+  assert.equal(h.db.db.prepare('SELECT summary_requested FROM research_runs WHERE run_id=?').get(r.runId)!.summary_requested,0);
+  assert.equal(h.db.db.prepare("SELECT COUNT(*) n FROM run_events WHERE run_id=? AND type='research.summary.requested'").get(r.runId)!.n,0);
+ };
+ reject();
+ h.complete();
+ reject();
+ h.advance(r.runId);h.complete({summary:'全部交锋完成'});
+ assert.equal(h.kernel.report(r.runId)!.execution,'complete');
+ const result=h.db.db.prepare('SELECT partial,stop_reason FROM runs WHERE id=?').get(r.runId)!;
+ assert.equal(result.partial,0);assert.equal(result.stop_reason,'completed');
+});
+
+test('research: 尚有待交锋时可重复请求汇总，当前发言保留且只发一次事件',t=>{
+ const h=fixture(t),r=h.createV2();
+ for(let i=0;i<2;i++){h.complete();h.advance(r.runId);}
+ assert.equal(h.context().phase.phase_key,'round_1_pro');
+ h.kernel.requestSummary(r.runId);h.kernel.requestSummary(r.runId);
+ h.complete();h.advance(r.runId);assert.equal(h.context().phase.role,'host');
+ h.complete({summary:'按已完成发言汇总'});
+ assert.equal(h.kernel.report(r.runId)!.execution,'early_summary');
+ assert.equal(h.db.db.prepare("SELECT COUNT(*) n FROM run_events WHERE run_id=? AND type='research.summary.requested'").get(r.runId)!.n,1);
+ assert.equal(h.db.db.prepare("SELECT phase_key FROM phase_tasks WHERE run_id=? AND status='skipped'").get(r.runId)!.phase_key,'round_1_con');
+});
+
+test('research: 归档合法 UTF-8 的替换字符；损坏字节仍不可归档',async t=>{
+ const h=fixture(t),r=h.createV2(),grant={canonical_root:h.dir,excludes_json:'[]'} as unknown as GrantRow;
+ const archive=(path:string,bytes:Buffer)=>{
+  writeFileSync(join(h.dir,path),bytes);
+  return h.kernel.archiveFileRead(h.attempt(),grant,{path,hash:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length});
+ };
+ const text='\uFEFF文档中明确展示字符 \uFFFD。';
+ const result=await archive('valid.txt',Buffer.from(text));
+ assert.ok(result.sourceId);
+ assert.equal(h.kernel.records(r.runId).find(x=>x.id===result.sourceId)?.content,text);
+ assert.match(String((await archive('broken.txt',Buffer.from([0x61,0xff]))).sourceNote),/UTF-8/);
+});

@@ -313,7 +313,7 @@ html[data-desktop-chrome="win32"] :is(.topbar,.settings-header,.drawer:not(.outp
   font-size: var(--text-ui-base); text-decoration: none; padding: 0; flex: none;
 }
 .text-btn:hover { color: var(--fg); }
-/* ===== 登录页：参考 Claude Cage account-gate / account-entry（MIT） ===== */
+/* ===== 登录页 ===== */
 .login-screen{height:100dvh;display:flex;flex-direction:column;align-items:center;padding:clamp(14px,2.75vh,24px) 32px;background:var(--bg);color:var(--fg);overflow-x:hidden;overflow-y:auto;scrollbar-gutter:stable}
 .login-brand{align-self:flex-start;display:flex;align-items:center;gap:10px;font-size:18px;font-weight:600;flex:none}
 .login-brand .logo{width:28px;height:28px}.login-brand-en{font-weight:450;color:var(--fg-subtle)}
@@ -420,6 +420,12 @@ html[data-desktop-chrome="win32"] :is(.topbar,.settings-header,.drawer:not(.outp
 /* 安全居中：放得下时 auto margin 对分上下留白，放不下时归 0 从顶部起滚（内容裁进区域盒，不再溢出盖顶栏）。 */
 .conversation-region.is-draft .timeline-scroll { flex: none; overflow: visible; margin-top: auto; }
 .conversation-region.is-draft .composer-seat { margin-bottom: auto; }
+.conversation-region.is-draft.is-research-draft{overflow:hidden;padding-bottom:0}
+.conversation-region.is-research-draft .timeline-scroll{flex:1 1 0;min-height:0;margin:0;overflow:auto;overscroll-behavior:contain;scroll-padding-block:12px;padding-top:clamp(16px,4vh,36px)}
+.conversation-region.is-research-draft .composer-seat{margin:0;border-top:1px solid var(--border);padding:8px 0 0}
+.conversation-region.is-research-draft .composer-seat .composer{border:1px solid var(--border);border-radius:var(--radius-l,16px)}
+.conversation-region.is-research-draft .composer-seat .composer textarea{min-height:32px}
+.conversation-region.is-research-draft .composer-seat .composer-caption{padding-top:5px}
 .conversation-region.is-draft .composer { max-width: 672px; }
 .conversation-region.is-draft .composer-wrap { padding-top: 0; }
 .empty-state .empty-logo { width: 64px; height: 64px; margin-bottom: 14px; }
@@ -472,10 +478,14 @@ html[data-desktop-chrome="win32"] :is(.topbar,.settings-header,.drawer:not(.outp
   .icon-btn { width: 44px; height: 44px; }
   .tb-menu { display: inline-grid; }
   .topbar { padding: 2px 8px; gap: 4px; }
-  .tb-title h1 { display: none; }
+  .tb-title h1 { display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--text-ui-sm); }
+  .topbar.has-task .tb-project-context{display:none}
+  .topbar.has-task .tb-title{flex:1 1 0;min-width:0;overflow:hidden}
+  .topbar.has-task .tb-title .chip{flex:none}
+  .topbar.has-task .work-mode-picker {max-width:clamp(72px,24vw,190px)}
   .tb-title { min-width: 0; gap: 4px; }
   .tag-mock { display: none; }
-  .conversation-region.is-draft { padding-bottom: 4vh; }
+  .conversation-region.is-draft:not(.is-research-draft) { padding-bottom: 4vh; }
   .mode-menu-item { min-height: 64px; }
   .empty-state h2 { font-size: 20px; }
 }

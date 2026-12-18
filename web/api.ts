@@ -40,6 +40,23 @@ export async function v1<T>(url: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase();
   if (csrfToken && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method)) headers.set('X-CSRF-Token', csrfToken);
   const response = await fetch(url, { ...init, headers });
+  return readV1<T>(response, generation);
+}
+
+export type ConditionalData<T> = { notModified: true } | { notModified: false; data: T; etag: string | null };
+/** 私有数据不进入浏览器 HTTP 缓存；只由调用中的面板持有本任务的验证器。 */
+export async function v1Conditional<T>(url: string, etag: string | null, signal: AbortSignal): Promise<ConditionalData<T>> {
+  const generation = sessionGeneration;
+  const response = await fetch(url, { signal, cache: 'no-store', headers: etag ? { 'If-None-Match': etag } : {} });
+  if (generation !== sessionGeneration) throw new ApiError('SESSION_EXPIRED', '会话已变更，请重新加载', 401);
+  if (response.status === 304) return { notModified: true };
+  const data = await readV1<T>(response, generation);
+  if (generation !== sessionGeneration) throw new ApiError('SESSION_EXPIRED', '会话已变更，请重新加载', 401);
+  if (!data) throw new ApiError('INTERNAL_ERROR', '研究数据不可用', response.status);
+  return { notModified: false, etag: response.headers.get('ETag'), data };
+}
+
+async function readV1<T>(response: Response, generation: number): Promise<T> {
   const text = await response.text();
   let body: unknown;
   try { body = text ? JSON.parse(text) : undefined; } catch { body = undefined; }

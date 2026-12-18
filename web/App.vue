@@ -31,7 +31,7 @@ import { statusLabel, statusKind } from './status';
 import { loadThemePref, setThemePref, applyTheme, type ThemePref } from './theme';
 import { loadLanguagePref, setLanguagePref, t, type LanguagePref } from './ui/i18n/index';
 import { v1, setCsrfToken,ApiError } from './api';
-import { modeInfo, type WorkMode } from './modes';
+import { type WorkMode } from './modes';
 import PrismLogo from './components/PrismLogo.vue';
 import { RealRunSession } from './view-model/realRun';
 import RealTimeline from './components/RealTimeline.vue';
@@ -145,7 +145,7 @@ const researchCriteria=ref<Array<{text:string;mustHave:boolean}>>([{text:'',must
 const researchReviewSource=ref<string|null>(null);
 // 复核议题须与来源研究逐字一致（后端校验）；记录原议题供提示、恢复与提交前比对。
 const researchReviewObjective=ref<string|null>(null);
-const researchSetupReveal=ref(0);
+const advancedResearchReveal=ref(0);
 // 能力扩展（发起时显式挑字段，服务端冻结）：技能改由已启用技能装配自动下发（与普通任务同一份清单）；
 // MCP仍为只读声明工具显式勾选。
 const researchMcpToolIds=ref<string[]>([]);
@@ -208,18 +208,17 @@ async function importSessionAsResearchSource(payload:{runId:string;title:string}
   const current=researchSourceText.value.trim();
   const separator=current?'\n\n':'';
   const remaining=20_000-current.length-separator.length;
-  if(remaining<=20){toast('参考资料已达到 20,000 字符上限，请精简后再导入',{variant:'warning'});researchSetupReveal.value++;return;}
+  if(remaining<=20){toast('参考资料已达到 20,000 字符上限，请精简后再导入',{variant:'warning'});advancedResearchReveal.value++;return;}
   const truncated=block.length>remaining;
   researchSourceText.value=current+separator+(truncated?block.slice(0,remaining):block);
-  researchSetupReveal.value++;
+  advancedResearchReveal.value++;
   toast(truncated?`已导入「${label}」（已按剩余空间截取至 20,000 字符上限）`:`已导入「${label}」到${workMode.value==='jury'?'参考依据资料':'共同资料'}`,{variant:truncated?'warning':'success'});
  }catch(e){
   toast(e instanceof Error?e.message:'导入会话内容失败，原资料草稿已保留',{variant:'warning'});
  }
 }
-// 展开研究设置并定位到第一个待填的评审字段（复核入口与提交校验共用）。
+// 复核入口及提交校验：只把视线带到相应必填栏，不展开可选的高级配置。
 function revealJuryField(field:'subject'|'criteria'){
- researchSetupReveal.value++;
  void nextTick(()=>requestAnimationFrame(()=>{
   const selector=field==='subject'?'.research-jury .jury-subject input, .research-jury .jury-subject textarea':'.research-jury .criterion-row input[type="text"]';
   const inputs=[...document.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>(selector)];
@@ -565,8 +564,8 @@ function changeMode(mode: WorkMode) {
   closeRealSession();
   resetResearchDraft();
   workMode.value = mode; activeConversationId.value=null; error.value = ''; sidebarOpen.value = false;
-  // 输入优先：进入研究模式直接把光标放进议题输入框，明确「这里输入」。rAF 保证落在模式菜单收回焦点的 nextTick 之后。
-  if (mode !== 'ordinary') void nextTick(() => requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus()));
+  // 独立评审优先聚焦被评对象；不把光标和滚动锚点移到底部的可选重点输入。
+  if (mode !== 'ordinary') focusTaskDraft(mode);
 }
 function openFiles() {
   // 复用详情按钮的网格展开动画；仅在网格列真的会变化时启动，避免重复点击时白挂 600ms 兜底计时器。
@@ -675,6 +674,15 @@ function closeRealSession() {
   if (realSession.value) { realSession.value.dispose(); realSession.value = null; }
 }
 
+function focusTaskDraft(mode:WorkMode) {
+ void nextTick(()=>requestAnimationFrame(()=>{
+  if(realSession.value||workMode.value!==mode)return;
+  if(timeline.value)timeline.value.scrollTop=0;
+  const selector=mode==='jury'?'.jury-subject input[type="text"]':'.composer textarea';
+  document.querySelector<HTMLElement>(selector)?.focus({preventScroll:true});
+ }));
+}
+
 function newTask() {
   overlayTrigger = null;
   sidebarOpen.value = false;
@@ -684,8 +692,23 @@ function newTask() {
   restoredResearch.value = null; researchRestoreOpen.value = true; researchHandoffDraft.value = null;
 
   error.value = '';
-  void nextTick(() => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus());
+  focusTaskDraft(workMode.value);
 }
+
+const researchDraftHint=computed(()=>{
+ if(realSession.value||workMode.value==='ordinary')return '';
+ if(workMode.value==='jury'){
+  if(researchReviewSource.value&&objective.value.trim()!==researchReviewObjective.value?.trim())return t('app.reviewObjectiveChanged');
+  const issue=juryDraftIssue(researchSubject.value,researchCriteria.value);
+  if(issue)return t(issue==='subject'?'research.setup.needSubject':'research.setup.needCriteria');
+ }else{
+  if(!objective.value.trim())return t('research.setup.needTopic');
+  if(researchDecision.value&&!normalizeDecision(researchDecision.value,objective.value).ready)return t('app.decisionIncomplete');
+ }
+ if(!projectId.value||!grantId.value)return t('composer.caption.needProject');
+ if(!binding.value)return t('composer.caption.pickModel');
+ return t('research.setup.ready');
+});
 
 async function create() {
   if (attachmentUploading.value || busy.value || permissionSaving.value) return;
@@ -1076,7 +1099,7 @@ onUnmounted(() => {
         :project-name="projectName" :mode="workMode" :title="realSession ? realRunMeta[realSession.runId]?.title || realObjective : ''" :status="headerStatus" :detail-open="drawerOpen" :detail-tab="drawerTab" :sidebar-expanded="sidebarExpanded" :eye-care="preferences.eyeCare"
         @open-outputs="openOutputs" @toggle-detail="toggleDetail" @toggle-sidebar="toggleSidebar" @change-mode="changeMode" @toggle-eye-care="preferences = { ...preferences, eyeCare: !preferences.eyeCare }"
       />
-      <section class="conversation-region" :class="{ 'is-draft': !realSession }">
+      <section class="conversation-region" :class="{ 'is-draft': !realSession, 'is-research-draft': !realSession&&workMode!=='ordinary' }">
       <!-- 问题导轨只随 RealTimeline 出现：纯研究视图由 ResearchPanel 自带的阶段导轨接管左缘，避免双轨重叠。 -->
       <ConversationRail v-if="realSession && workMode==='ordinary'" :items="railItems" :active-id="railActiveId" @locate="locateRailItem" />
       <div v-if="realSession" class="conversation-feature-actions"><button class="text-btn" type="button" :aria-expanded="findOpen" @click="findOpen=!findOpen">{{t('app.findConversation')}}</button><button class="text-btn" type="button" :aria-expanded="contextHistoryOpen" @click="contextHistoryOpen=!contextHistoryOpen">{{t('app.organizeHistory')}}</button></div>
@@ -1084,30 +1107,30 @@ onUnmounted(() => {
       <div v-if="realSession&&contextHistoryOpen" class="context-history-seat"><ContextHistoryPanel :run-id="realSession.runId"/></div>
       <div ref="timeline" class="timeline-scroll" @scroll="updateRailActive">
         <template v-if="realSession&&workMode!=='ordinary'">
-          <ResearchPanel :key="realSession.runId" ref="researchPanel" :run-id="realSession.runId" :mode="workMode" :objective="realObjective" :status="realSession.status.value" :failure="realSession.failure.value?.message||realSession.stopReason.value||undefined" :busy="busy" @retry="retryRun(realSession.runId)" @review="reviewResearch" @settings="openSettings('models')" @continue="continueConversation" @handoff="handoffDialog={prefill:$event,sourceRunId:realSession.runId}" @open-source="openRealRun" />
+          <ResearchPanel :key="realSession.runId" ref="researchPanel" :run-id="realSession.runId" :mode="workMode" :objective="realObjective" :status="realSession.status.value" :connected="realSession.connected.value" :revision="realSession.researchRevision.value" :auth-expired="realSession.researchAuthExpired.value" :failure="realSession.failure.value?.message||realSession.stopReason.value||undefined" :busy="busy" @retry="retryRun(realSession.runId)" @review="reviewResearch" @settings="openSettings('models')" @continue="continueConversation" @handoff="handoffDialog={prefill:$event,sourceRunId:realSession.runId}" @open-source="openRealRun" />
         </template>
         <template v-else-if="realSession&&restoredResearch">
           <section class="research-restore">
             <header class="research-restore-bar"><span>{{t('research.restoreTitle')}}</span><button class="text-btn" type="button" :aria-expanded="researchRestoreOpen" @click="researchRestoreOpen=!researchRestoreOpen">{{researchRestoreOpen?t('research.restoreCollapse'):t('research.restoreExpand')}}</button></header>
-            <ResearchPanel v-if="researchRestoreOpen" :key="restoredResearch.runId" ref="researchPanel" :with-rail="false" :run-id="restoredResearch.runId" :mode="restoredResearch.mode" :objective="restoredResearch.objective||realObjective" :status="restoredResearch.status" :busy="busy" @review="reviewResearch" @settings="openSettings('models')" @continue="continueConversation" @handoff="handoffDialog={prefill:$event,sourceRunId:restoredResearch.runId}" @open-source="openRealRun" />
+            <ResearchPanel v-if="researchRestoreOpen" :key="restoredResearch.runId" ref="researchPanel" :run-id="restoredResearch.runId" :mode="restoredResearch.mode" :objective="restoredResearch.objective||realObjective" :status="restoredResearch.status" :busy="busy" @review="reviewResearch" @settings="openSettings('models')" @continue="continueConversation" @handoff="handoffDialog={prefill:$event,sourceRunId:restoredResearch.runId}" @open-source="openRealRun" />
           </section>
           <RealTimeline ref="realTimeline" :session="realSession" :objective="realObjective" :follow-output="preferences.followOutput" :busy="busy" :retrying="retryingRunId===realSession.runId" @open-settings="openSettings('models')" @resume="resumeRun" @retry="retryRun" @fork-edit="onForkEdit" @fork="onFork" @review-reply="reviewAssistantReply" />
         </template>
         <RealTimeline ref="realTimeline" v-else-if="realSession" :session="realSession" :objective="realObjective" :follow-output="preferences.followOutput" :busy="busy" :retrying="retryingRunId===realSession.runId" @open-settings="openSettings('models')" @resume="resumeRun" @retry="retryRun" @fork-edit="onForkEdit" @fork="onFork" @review-reply="reviewAssistantReply" />
+        <ResearchSetup v-else-if="workMode!=='ordinary'" :mode="workMode" :configs="configs" :binding="binding" v-model:models="researchModels" v-model:rounds="researchRounds" v-model:source-text="researchSourceText" v-model:decision="researchDecision" v-model:subject="researchSubject" v-model:criteria="researchCriteria" v-model:mcp-tool-ids="researchMcpToolIds" :objective="objective" :project-id="projectId" :grant-id="grantId" :review-objective="researchReviewSource?researchReviewObjective:null" :advanced-reveal-token="advancedResearchReveal" @restore-objective="restoreReviewObjective" @cancel-review="cancelReview" />
         <div v-else class="empty-state">
           <PrismLogo class="empty-logo" />
-          <h2>{{ workMode === 'ordinary' ? t('app.empty.ordinary.title') : workMode === 'debate' ? t('app.empty.debate.title') : t('app.empty.jury.title') }}</h2>
-          <div class="empty-suggestions" v-if="workMode==='ordinary'"><button v-for="suggestion in [t('app.empty.suggestion1'),t('app.empty.suggestion2'),t('app.empty.suggestion3')]" :key="suggestion" @click="objective=suggestion">{{suggestion}}</button></div>
-          <span>{{ workMode === 'ordinary' ? t('app.empty.ordinary.sub') : modeInfo(workMode).description }}</span>
+          <h2>{{t('app.empty.ordinary.title')}}</h2>
+          <div class="empty-suggestions"><button v-for="suggestion in [t('app.empty.suggestion1'),t('app.empty.suggestion2'),t('app.empty.suggestion3')]" :key="suggestion" @click="objective=suggestion">{{suggestion}}</button></div>
+          <span>{{t('app.empty.ordinary.sub')}}</span>
         </div>
       </div>
       <TodoPanel v-if="realSession" :plan="realSession.todos.value" :is-streaming="realSession.isActive.value" />
       <div v-if="!realSession||workMode==='ordinary'||realSession.status.value!=='succeeded'" class="composer-seat" :class="{'has-session': !!realSession, 'has-research': !realSession&&workMode!=='ordinary'}">
-      <ResearchSetup v-if="!realSession&&workMode!=='ordinary'" :mode="workMode" :configs="configs" :binding="binding" v-model:models="researchModels" v-model:rounds="researchRounds" v-model:source-text="researchSourceText" v-model:decision="researchDecision" v-model:subject="researchSubject" v-model:criteria="researchCriteria" v-model:mcp-tool-ids="researchMcpToolIds" :objective="objective" :project-id="projectId" :grant-id="grantId" :review-objective="researchReviewSource?researchReviewObjective:null" :reveal-token="researchSetupReveal" @restore-objective="restoreReviewObjective" @cancel-review="cancelReview" />
       <ConversationQueuePanel v-if="realSession&&workMode==='ordinary'" ref="queuePanel" :run-id="realSession.runId" :active="realSession.isActive.value" @sent="$event!==realSession?.runId&&openRealRun($event)"/>
       <ErrorBanner v-if="error" :message="error" :detail="errorMeta?.detail" :code="errorMeta?.code" :request-id="errorMeta?.requestId" :action-label="errorMeta?.action?.label" dismissible @action="runErrorAction" @dismiss="clearError"/>
       <UserQuestionPanel v-if="realSession?.pendingQuestion.value" :key="realSession.pendingQuestion.value.id" :session="realSession" :request="realSession.pendingQuestion.value"/>
-      <TaskComposer :shortcuts="shortcuts"
+      <TaskComposer :shortcuts="shortcuts" :research-draft-hint="researchDraftHint"
         v-model:objective="objective" v-model:binding="binding" :configs="configs" :preferences="preferences"
         :thinking-level="thinkingOverride" @update:thinking-level="onThinkingLevelChange"
         :mode="workMode" :approval-mode="realSession && canStop?(realRunMeta[realSession.runId]?.approvalMode||projectApprovalMode):projectApprovalMode" :permission-saving="permissionSaving" :busy="busy || permissionSaving || realSession?.busy.value === true" :can-stop="canStop" :stopping="stopping"

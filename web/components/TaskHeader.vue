@@ -19,7 +19,7 @@ const emit = defineEmits<{ (e: 'toggle-detail'): void; (e: 'toggle-sidebar'): vo
 </script>
 
 <template>
-  <header class="topbar" :class="{'is-draft': !title}">
+  <header class="topbar" :class="{'is-draft': !title,'has-task':!!title}">
     <button class="icon-btn tb-menu" type="button" :title="sidebarExpanded?'收起任务列表':'打开任务列表'" :aria-label="sidebarExpanded?'收起任务列表':'打开任务列表'" :aria-expanded="sidebarExpanded" aria-controls="workspace-sidebar" @click="emit('toggle-sidebar')">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
     </button>

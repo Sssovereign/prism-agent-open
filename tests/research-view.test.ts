@@ -1,11 +1,31 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {phaseNavLabel,railGroupKey,phaseAtScroll,claimTargetIndex,speechSummary,majorityVerdict,inputViewOf,dispositionFields,reviewSubjectFor,normalizeDecision,juryDraftIssue,effectiveJuryObjective,reviewCriteriaFor,JURY_CRITERIA_TEMPLATES,appendCriteriaTemplate,jurySubjectFromReply,linkRecordRefs} from '../web/view-model/research.js';
+import {researchProgress,researchAnchorTop,canRequestEarlySummary,phaseNavLabel,railGroupKey,phaseAtScroll,claimTargetIndex,speechSummary,majorityVerdict,inputViewOf,dispositionFields,reviewSubjectFor,normalizeDecision,juryDraftIssue,effectiveJuryObjective,reviewCriteriaFor,JURY_CRITERIA_TEMPLATES,appendCriteriaTemplate,jurySubjectFromReply,linkRecordRefs} from '../web/view-model/research.js';
 import type {ResearchRecord,ResearchReport,ResearchView} from '../contracts/research.js';
 
 const record=(over:Partial<ResearchRecord>):ResearchRecord=>({id:'r',kind:'source',participantId:null,phaseTaskId:null,title:'资料',content:'',hash:'h',url:null,truncated:false,published:true,...over});
 const view=(over:Partial<ResearchView>):ResearchView=>({id:'v',phaseTaskId:'pt1',participantId:'p1',role:'pro',recordIds:['r'],hashes:{r:'h'},tools:['research_read','research_search'],supplementThrough:0,policyVersion:'research-v1',...over});
 const report=(over:Partial<ResearchReport>={}):ResearchReport=>({version:2,runId:'run',mode:'debate',text:'结论',execution:'complete',evidenceStatus:'insufficient',sourceCount:0,evidenceCount:0,claimCount:0,tally:null,limitations:[],recordIds:[],...over});
+
+test('研究进度只计提交完的初判，汇总不计为第四票；导航按实际粘滞高度定位',()=>{
+ const phases=[{role:'juror',status:'succeeded'},{role:'juror',status:'running'},{role:'juror',status:'pending'},{role:'aggregate',status:'pending'}];
+ assert.deepEqual(researchProgress('jury',phases),{current:phases[1],done:1,total:3,skipped:0});
+ assert.deepEqual(researchProgress('debate',[{role:'pro',status:'succeeded'},{role:'con',status:'skipped'},{role:'host',status:'pending'}]),{current:null,done:1,total:2,skipped:1});
+ assert.equal(researchAnchorTop(300,81,260,43),424);
+ assert.equal(researchAnchorTop(0,81,90,43),0);
+});
+
+test('提前汇总入口只在运行中的辩论尚有未开始交锋时显示',()=>{
+ const pending={role:'con',roundNo:1,status:'pending'};
+ assert.equal(canRequestEarlySummary('debate','created',[pending]),true);
+ assert.equal(canRequestEarlySummary('debate','running',[pending]),true);
+ assert.equal(canRequestEarlySummary('jury','running',[pending]),false);
+ assert.equal(canRequestEarlySummary('debate','waiting_input',[pending]),false);
+ assert.equal(canRequestEarlySummary('debate','running',[]),false);
+ for(const status of ['running','succeeded','skipped']){
+  assert.equal(canRequestEarlySummary('debate','running',[{...pending,roundNo:0},{...pending,status},{role:'host',status:'pending'}]),false);
+ }
+});
 
 test('评审议题优先人工输入，否则由标题生成并限制长度',()=>{
  assert.equal(effectiveJuryObjective(' 指定重点 ',{title:'方案 A'}),'指定重点');

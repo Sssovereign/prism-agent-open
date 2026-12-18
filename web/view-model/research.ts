@@ -3,10 +3,26 @@ export { effectiveJuryObjective } from '../../contracts/research.js';
 
 /** 研究面板的纯视图逻辑：阶段导航、主张回应定位、输入视野分类。node:test 可直接验证。 */
 
+export function researchProgress<T extends {role:string;status:string}>(mode: string, phases: readonly T[]) {
+	const counted = phases.filter(p => mode === 'jury' ? p.role === 'juror' : p.role === 'pro' || p.role === 'con');
+	return { current: phases.find(p => p.status === 'running') ?? null, done: counted.filter(p => p.status === 'succeeded').length,
+		total: counted.length, skipped: counted.filter(p => p.status === 'skipped').length };
+}
+
+export function researchAnchorTop(scroll: number, containerY: number, anchorY: number, stickyHeight: number): number {
+	return Math.max(0, scroll + anchorY - containerY - stickyHeight - 12);
+}
+
 export interface ResearchPhaseLite {
 	id: string; label: string; role: string; ordinal: number;
 	phaseKey?: string; roundNo?: number; status: string; sealed?: boolean;
 	model?: { displayName?: string } | null;
+}
+
+/** 开题必须保留。末场交锋开始后已无可跳过的阶段，不再提供提前汇总。 */
+export function canRequestEarlySummary(mode: string, status: string, phases: ReadonlyArray<Pick<ResearchPhaseLite, 'role' | 'roundNo' | 'status'>>): boolean {
+	return mode === 'debate' && ['created', 'running'].includes(status)
+		&& phases.some(p => (p.role === 'pro' || p.role === 'con') && (p.roundNo ?? 0) > 0 && p.status === 'pending');
 }
 
 /** 阶段导航标签：辩论=正方/反方开题＋第N轮交锋＋主持；评审=陪审员一/二/三＋汇总。文案由调用方按语言传入。 */

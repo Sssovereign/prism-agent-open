@@ -83,3 +83,26 @@ for(const [name, body] of [
   assert.equal(session.loadError.value,'');
  });
 }
+
+test('disposing a session aborts pending reads; late responses do not revive it',async t=>{
+ const waiting:Array<{signal:AbortSignal;resolve:(r:Response)=>void}>=[];
+ t.mock.method(globalThis,'fetch',(_url:string,init:RequestInit)=>new Promise<Response>(resolve=>waiting.push({signal:init.signal!,resolve})));
+ const view=new RealRunSession('r');
+ const work=[view.retryHistory(),view.refreshUsage(),view.refreshTodos(),view.refreshQuestions()];
+ assert.ok(waiting.every(w=>w.signal&&!w.signal.aborted));assert.equal(waiting.length,4);
+ view.dispose();assert.ok(waiting.every(w=>w.signal.aborted));
+ for(const w of waiting)w.resolve(response({runs:[],todos:[{id:'stale'}],questions:[]}));
+ await Promise.all(work);
+ assert.equal(view.status.value,'loading');assert.equal(view.usage.value,null);assert.deepEqual(view.todos.value,[]);
+});
+
+test('research revision follows phase and model activity, not assistant token deltas',()=>{
+ const s=new RealRunSession('r');s.runs.value=[{...run(),mode:'jury'}];
+ const h=s as unknown as {handleFrame(frame:{type:string;seq?:number;event?:ConversationEvent}):void};
+ h.handleFrame({type:'event',event:event(1,'message.delta',{content:'synthetic temporary text'})});
+ assert.equal(s.researchRevision.value,0);
+ h.handleFrame({type:'event',event:event(2,'research.phase.completed',{})});
+ h.handleFrame({type:'research_changed',seq:3});h.handleFrame({type:'research_changed',seq:3});
+ assert.equal(s.researchRevision.value,2);
+ s.dispose();
+});

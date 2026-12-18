@@ -182,12 +182,12 @@ function onKeyUp(event: KeyboardEvent) {
 .thought-range::-moz-range-track { height: 32px; background: transparent; }
 .thought-range::-moz-range-thumb { width: 28px; height: 28px; border: 0; border-radius: 50%; background: transparent; }
 .thought-range::-moz-range-progress { background: transparent; }
-:global([data-reduce-motion=true]) .thought-bubbles { display: none; }
-:global([data-reduce-motion=true]) .thought-bubble { animation: none; }
-:global([data-reduce-motion=true]) .thought-stop,
-:global([data-reduce-motion=true]) .thought-thumb,
-:global([data-reduce-motion=true]) .thought-fill,
-:global([data-reduce-motion=true]) .thought-fill::before { transition: none; }
+:global([data-reduce-motion=true] .thought-bubbles) { display: none; }
+:global([data-reduce-motion=true] .thought-bubble) { animation: none; }
+:global([data-reduce-motion=true] .thought-stop),
+:global([data-reduce-motion=true] .thought-thumb),
+:global([data-reduce-motion=true] .thought-fill),
+:global([data-reduce-motion=true] .thought-fill::before) { transition: none; }
 @media (prefers-reduced-motion: reduce) {
   .thought-bubbles { display: none; }
   .thought-bubble { animation: none; }

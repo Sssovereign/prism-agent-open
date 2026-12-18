@@ -394,13 +394,37 @@ export function registerRunRoutes(app: FastifyInstance, deps: RunRoutesDeps, aut
             connection: 'keep-alive',
         });
         let open = true;
+        let blocked = false;
+        let timer: ReturnType<typeof setInterval> | undefined;
         let lastWriteAt = Date.now();
-        req.raw.on('close', () => { open = false; });
-        const send = (payload: Record<string, unknown>): void => {
-            if (!open) return;
-            try { res.write(`data: ${JSON.stringify(payload)}\n\n`); lastWriteAt = Date.now(); }
-            catch { open = false; }
+        const afterDrain = () => { blocked = false; };
+        const cleanup = () => {
+            open = false;
+            clearInterval(timer);
+            res.off('drain', afterDrain);
+            res.off('finish', cleanup);
+            res.off('close', cleanup);
+            res.off('error', cleanup);
         };
+        const finish = () => { cleanup(); if (!res.destroyed && !res.writableEnded) res.end(); };
+        res.on('drain', afterDrain);
+        res.once('finish', cleanup);
+        res.once('close', cleanup);
+        res.once('error', cleanup);
+        const write = (chunk: string): boolean => {
+            if (!open || blocked || res.destroyed) return false;
+            try { blocked = !res.write(chunk); lastWriteAt = Date.now(); return true; }
+            catch { finish(); return false; }
+        };
+        const send = (payload: Record<string, unknown>): boolean => write(`data: ${JSON.stringify(payload)}\n\n`);
+        const identity = (req as unknown as {session?: RunSession}).session;
+        const stillAuthenticated = () => !identity || !!db.db.prepare(`SELECT 1 FROM sessions s JOIN users u ON s.user_id=u.id
+            WHERE s.id=? AND u.id=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.disabled=0`).get(identity.sessionId,userId,new Date().toISOString());
+        const researchMode = run.mode==='debate'||run.mode==='jury';
+        // 研究面板需要知道模型请求计数变化，但不能获得 audit 事件的内容。
+        const streamFilter = researchMode
+            ? `(visibility IN ${PUBLIC_EVENT_VISIBILITIES} OR (visibility='audit' AND type='model.request.started'))`
+            : `visibility IN ${PUBLIC_EVENT_VISIBILITIES}`;
         // 弱网心跳：空闲时写SSE注释帧（前端按data帧解析，注释行不产生事件）。
         // 高丢包下半开连接不再静默挂死——客户端watchdog在30s无字节时主动重连，游标续传不丢事件。
         // 间隔可经PRISM_SSE_HEARTBEAT_IDLE_MS覆盖（运维/测试用）。
@@ -410,44 +434,38 @@ export function registerRunRoutes(app: FastifyInstance, deps: RunRoutesDeps, aut
         // 快照
         send({ type: 'snapshot', run: runView(latestRun()) });
         let lastStatus = '';
-        const timer = setInterval(() => {
-            if (!open) { clearInterval(timer); try { res.end(); } catch { /* closed */ } return; }
-            if (Date.now() - lastWriteAt >= HEARTBEAT_IDLE_MS) {
-                try { res.write(': ping\n\n'); lastWriteAt = Date.now(); }
-                catch { open = false; }
+        if (!open) return;
+        timer = setInterval(() => {
+            if (!open || res.destroyed) { cleanup(); return; }
+            // 慢客户端只保留 Node 写缓冲里已有的帧；drain 前不继续查库或堆积数据。
+            if (blocked) {
+                if (Date.now()-lastWriteAt>=45_000) { cleanup(); res.destroy(); }
+                return;
             }
             try {
-                const rows = db.db.prepare(`SELECT seq, event_id, attempt_id, type, occurred_at, payload_json FROM run_events
-                    WHERE run_id=? AND seq > ? AND visibility IN ${PUBLIC_EVENT_VISIBILITIES} ORDER BY seq ASC LIMIT 200`)
+                if (!stillAuthenticated()) { send({type:'auth_expired'}); finish(); return; }
+                if (Date.now() - lastWriteAt >= HEARTBEAT_IDLE_MS) { write(': ping\n\n'); if (blocked) return; }
+                const rows = db.db.prepare(`SELECT seq, visibility, event_id, attempt_id, type, occurred_at, payload_json FROM run_events
+                    WHERE run_id=? AND seq > ? AND ${streamFilter} ORDER BY seq ASC LIMIT 200`)
                     .all(run.id, cursor) as unknown as Array<Record<string, unknown>>;
                 for (const row of rows) {
-                    cursor = Number(row.seq);
-                    send({
-                        type: 'event',
-                        event: {
-                            runId:run.id, seq: row.seq, eventId: row.event_id, attemptId: row.attempt_id, type: row.type,
-                            occurredAt: row.occurred_at, payload: JSON.parse(String(row.payload_json ?? '{}')),
-                        },
-                    });
+                    const sent = row.visibility==='audit'
+                        ? send({type:'research_changed',seq:row.seq})
+                        : send({type:'event',event:{
+                            runId:run.id, seq:row.seq, eventId:row.event_id, attemptId:row.attempt_id, type:row.type,
+                            occurredAt:row.occurred_at, payload:JSON.parse(String(row.payload_json??'{}')),
+                        }});
+                    if (sent) cursor = Number(row.seq);
+                    if (!sent || blocked) return;
                 }
                 const current = latestRun();
                 if (current.status !== lastStatus) {
-                    lastStatus = current.status;
-                    send({ type: 'run', run: runView(current) });
+                    if (send({type:'run',run:runView(current)})) lastStatus=current.status;
+                    if (blocked) return;
                 }
-                const pending = db.db.prepare(`SELECT 1 FROM run_events WHERE run_id=? AND seq>? AND visibility IN ${PUBLIC_EVENT_VISIBILITIES} LIMIT 1`).get(run.id,cursor);
-                if (TERMINAL.has(current.status) && !pending) {
-                    send({ type: 'end', run: runView(current) });
-                    clearInterval(timer);
-                    open = false;
-                    res.end();
-                }
-            }
-            catch {
-                clearInterval(timer);
-                open = false;
-                try { res.end(); } catch { /* closed */ }
-            }
+                const pending = db.db.prepare(`SELECT 1 FROM run_events WHERE run_id=? AND seq>? AND ${streamFilter} LIMIT 1`).get(run.id,cursor);
+                if (TERMINAL.has(current.status) && !pending) { send({type:'end',run:runView(current)}); finish(); }
+            } catch { finish(); }
         }, 400);
         timer.unref?.();
     });

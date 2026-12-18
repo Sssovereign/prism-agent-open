@@ -38,7 +38,7 @@ mkdirSync(appDir, { recursive: true }); mkdirSync(runtimeWorkspace, { recursive:
 const licenses = join(stage, 'licenses');
 mkdirSync(licenses);
 copyFileSync(join(root, 'NOTICE.md'), join(licenses, 'NOTICE.md'));
-for (const source of ['web/vendor/zcode', 'web/vendor/dsh', 'web/vendor/claude-cage', 'web/public/material-icons']) {
+for (const source of ['web/vendor/zcode', 'web/vendor/dsh', 'web/public/material-icons']) {
   const destination = join(licenses, source); mkdirSync(destination, { recursive: true });
   for (const name of readdirSync(join(workspace, source)).filter(name => /^(LICENSE|NOTICE|provenance)/i.test(name))) {
     if (name === 'provenance.json') {
