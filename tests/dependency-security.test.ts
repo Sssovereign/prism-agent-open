@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,6 +10,49 @@ import staticFiles from '@fastify/static';
 
 const require = createRequire(import.meta.url);
 const sandboxRequire = createRequire(require.resolve('@anthropic-ai/sandbox-runtime'));
+
+/**
+ * 生产依赖里曾有安全公告、靠 pnpm-workspace.yaml 的 overrides 钉住的包。
+ * 只检查 overrides 覆盖到的大版本线：[包名, 覆盖的最低大版本, 修复版本, 公告内容]
+ */
+const PINNED_PACKAGES: Array<[string, number, string, string]> = [
+  ['cross-spawn', 7, '7.1.2', 'Windows批处理命令注入与反斜杠参数注入'],
+  ['ws', 8, '8.23.0', '自动pong响应导致内存耗尽'],
+  ['semver', 7, '7.8.6', '版本范围解析ReDoS'],
+  ['builder-util-runtime', 9, '9.7.0', '跨源重定向泄露PRIVATE-TOKEN'],
+  ['dompurify', 3, '3.5.0', 'SAFE_FOR_TEMPLATES绕过'],
+  ['node-forge', 1, '1.4.4', '多素数RSA私钥被按两素数读取'],
+  ['minimatch', 7, '11.0.10', '通配模式二次方编译与缓存问题'],
+];
+
+function compareVersion(left: string, right: string): number {
+  const parts = (version: string) => version.replace(/[-+].*$/, '').split('.').map(Number);
+  const a = parts(left); const b = parts(right);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const difference = (a[i] ?? 0) - (b[i] ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return left.includes('-') ? -1 : 0;
+}
+
+test('依赖安全：生产依赖的已知漏洞版本被overrides钉在修复版本之上（以lockfile实际解析结果为准）', () => {
+  const lockfile = readFileSync(new URL('../../pnpm-lock.yaml', import.meta.url), 'utf8');
+  const workspace = readFileSync(new URL('../../pnpm-workspace.yaml', import.meta.url), 'utf8');
+  for (const [name, major, fixed, advisory] of PINNED_PACKAGES) {
+    const versions = [...new Set([...lockfile.matchAll(new RegExp(`^\\s{2,}'?${name}@([0-9][^'(:\\s]*)`, 'gm'))].map(match => match[1]!))]
+      .filter(version => Number(version.split('.')[0]) >= major);
+    assert.ok(versions.length > 0, `${name} 不在依赖树里时应从本检查移除`);
+    for (const version of versions) {
+      assert.ok(compareVersion(version, fixed) >= 0, `${name}@${version} 低于修复版本 ${fixed}（${advisory}）`);
+    }
+    assert.match(workspace, new RegExp(`'${name}@[<>]=?[^']*':\\s*(\\d+)\\.\\d+\\.\\d+`), `${name} 应保留 overrides 条目`);
+  }
+});
+
+test('依赖安全：vite开发服务器修复版本已安装（网络暴露的开发服务器可被远程执行代码）', () => {
+  const packageJson = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { devDependencies: Record<string, string> };
+  assert.ok(compareVersion(packageJson.devDependencies.vite ?? '0.0.0', '7.3.8') >= 0);
+});
 
 test('依赖安全：超长数组／Map／Set在逐元素校验前拒绝，避免错误数量放大', () => {
   const { z } = sandboxRequire('zod/v4');

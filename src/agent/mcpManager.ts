@@ -55,17 +55,45 @@ function connectionFor(db: Db, userId: string, server: McpServerRow): McpConnect
         : connectMcpServer(server.id, server.command, JSON.parse(server.args_json) as string[], JSON.parse(server.env_json) as Record<string, string>, onErrorMessage);
     connections.set(key, { db, fingerprint:connectionFingerprint(server), connection, lastUsed: Date.now() });
     sweepIdle();
+    scheduleSweep();
     return connection;
+}
+
+/** 空闲回收时限：PRISM_MCP_IDLE_MS 仅供测试缩短。 */
+function idleTtl(): number {
+    const override = Number(process.env.PRISM_MCP_IDLE_MS);
+    return Number.isFinite(override) && override > 0 ? override : IDLE_TTL_MS;
 }
 
 function sweepIdle(): void {
     const now = Date.now();
     for (const [key, entry] of connections) {
-        if (now - entry.lastUsed > IDLE_TTL_MS) {
+        if (now - entry.lastUsed > idleTtl()) {
             entry.connection.close('空闲回收');
             connections.delete(key);
         }
     }
+}
+
+// 空闲回收不能只靠"下一次新建连接"来触发：只要缓存里还有连接，就挂一个不阻止进程退出的定时器到期清扫，
+// 否则只用过一次的MCP服务进程会一直留到下次新建连接或应用退出。
+// 调用上限120s短于空闲时限，进行中的调用不会被回收（lastUsed在每次取用连接时刷新）。
+let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+let sweepAt = 0;
+function scheduleSweep(): void {
+    if (!connections.size) return;
+    const nextIdle = Math.min(...[...connections.values()].map(entry => entry.lastUsed)) + idleTtl();
+    // 已有定时器不晚于最早一条连接的回收时刻就沿用；明显更晚（如空闲时限被调短）则重新上弦
+    if (sweepTimer && sweepAt <= nextIdle + 1_000) return;
+    if (sweepTimer) clearTimeout(sweepTimer);
+    const timer = setTimeout(() => {
+        sweepTimer = null;
+        sweepIdle();
+        scheduleSweep();
+    }, Math.max(nextIdle - Date.now(), 1_000));
+    timer.unref?.();
+    sweepTimer = timer;
+    sweepAt = Date.now() + Math.max(nextIdle - Date.now(), 1_000);
 }
 
 /** 尝试连接并列出工具（连接测试用）；失败写入 last_error 并上抛明确错误。 */

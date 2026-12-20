@@ -172,7 +172,7 @@ interface Harness {
   close(): Promise<void>;
 }
 
-async function buildHarness(t: { after(fn: () => unknown): unknown }, upstream: { baseUrl: string; certPem: string }, memoryEnabled=false): Promise<Harness> {
+async function buildHarness(t: { after(fn: () => unknown): unknown }, upstream: { baseUrl: string; certPem: string }, memoryEnabled=false, runner: string = runnerEntry): Promise<Harness> {
   const dataDir = mkdtempSync(join(tmpdir(), 't05-data-'));
   const projectDir = mkdtempSync(join(tmpdir(), 't05-project-'));
   writeFileSync(join(projectDir, 'AGENTS.md'), '# 测试项目规则\n保持文件小而清晰。\n');
@@ -210,7 +210,7 @@ async function buildHarness(t: { after(fn: () => unknown): unknown }, upstream: 
   });
   const supervisor: Supervisor = new Supervisor({
     db, dataDir, tickets, registry, vault, gateway,
-    runnerEntry, nodePath: process.execPath,
+    runnerEntry: runner, nodePath: process.execPath,
     bindingCaCertPem: upstream.certPem,
   });
   // Legacy chain fixtures test foreground behavior; memory has dedicated end-to-end scenarios below.
@@ -1214,4 +1214,38 @@ test('压缩预检编号：旧编号与重复提交拒绝，清单由监督器�
  await h.supervisor.cancelRun(created.runId,'preflight-cancel');
  assert.equal((await propose(third.payload!.preflightId)).error?.code,'REQUEST_IN_PROGRESS');
  assert.equal(h.db.db.prepare('SELECT COUNT(*) n FROM context_checkpoints WHERE run_id=?').get(created.runId)!.n,1);
+});
+
+// 看门狗此前只看state=running的worker：运行器进程起来后一直不发ready（停在starting）要等30分钟运行预算才被取消。
+test('启动握手看门狗：运行器启动后保持沉默，超过启动宽限即判启动失败并结束进程；宽限内不受影响', { timeout: 60_000 }, async t => {
+  const upstream = await httpsFixture(t, { mode: 'error', requests: [] });
+  const silentDir = mkdtempSync(join(tmpdir(), 't05-silent-'));
+  const silentRunner = join(silentDir, 'runner.mjs');
+  writeFileSync(silentRunner, 'process.stdin.resume(); setInterval(() => {}, 1000);\n'); // 活着但不发任何帧
+  t.after(() => rmSync(silentDir, { recursive: true, force: true }));
+  const h = await buildHarness(t, upstream, false, silentRunner);
+  const watchdog = () => (h.supervisor as unknown as { watchdog(): void }).watchdog();
+  const worker = () => h.db.db.prepare('SELECT state, pid, created_at FROM worker_instances ORDER BY created_at DESC LIMIT 1').get() as { state: string; pid: number; created_at: string } | undefined;
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+  const created = h.supervisor.createOrdinaryRun({ userId: h.userId, sessionId: h.sessionId, projectId: h.projectId, conversationId: null, objective: '启动握手看门狗', modelConfigId: h.modelConfigId, modelId: 'test-model' });
+  const deadline = Date.now() + 20_000;
+  while (!(worker()?.pid && worker()!.state === 'starting') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+  const stalledWorker = worker();
+  assert.equal(stalledWorker?.state, 'starting', '运行器未发ready前worker应为starting');
+  const pid = stalledWorker!.pid;
+  assert.equal(alive(pid), true);
+
+  watchdog();
+  assert.equal(worker()?.state, 'starting', '启动宽限内看门狗不应干预');
+  assert.equal(alive(pid), true);
+
+  h.db.db.prepare('UPDATE worker_instances SET created_at=? WHERE pid=?').run(new Date(Date.now() - 3 * 60_000).toISOString(), pid); // 模拟已超过启动宽限
+  watchdog();
+  assert.equal(await waitForStatus(h.db, created.runId, ['failed'], 15_000), 'failed');
+  assert.equal((h.db.db.prepare('SELECT stop_reason FROM runs WHERE id=?').get(created.runId) as { stop_reason: string }).stop_reason, 'WORKER_START_TIMEOUT');
+  const after = await new Promise<number>(resolve => setTimeout(() => resolve(alive(pid) ? 1 : 0), 1500));
+  assert.equal(after, 0, '沉默的运行器进程应被结束');
+  const audit = h.db.db.prepare(`SELECT COUNT(*) n FROM run_events WHERE run_id=? AND type='runner.start_stalled'`).get(created.runId) as { n: number };
+  assert.equal(audit.n, 1, '留一条启动停滞的审计事件');
 });

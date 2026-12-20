@@ -9,6 +9,7 @@ import UiIcon from './UiIcon.vue';
 import ResearchObjectionForm from './ResearchObjectionForm.vue';
 import CopyMessageButton from '../conversation/CopyMessageButton.vue';
 import {t} from '../ui/i18n/index';
+import {safeHref} from '../conversation/markdown';
 import {canRequestEarlySummary,phaseNavLabel,phaseAtScroll,researchProgress,researchAnchorTop,claimTargetIndex,speechSummary,inputViewOf,majorityVerdict,dispositionFields,reviewSubjectFor,reviewCriteriaFor,storedClaims,linkRecordRefs,type ClaimTarget,type ResearchCriterionDraft} from '../view-model/research';
 const props=defineProps<{runId:string;status:string;mode:'debate'|'jury';busy:boolean;failure?:string;objective?:string;connected?:boolean;revision?:number;authExpired?:boolean}>();
 export interface ResearchReviewDraft {
@@ -511,7 +512,7 @@ onBeforeUnmount(()=>{
     <summary>{{record.title}} · {{record.kind}}{{record.truncated?` · ${t('research.records.truncated')}`:''}}</summary>
     <div class="record-body">
      <p class="record-meta">{{record.id}} · {{record.hash}}</p>
-     <a v-if="record.url" class="text-btn" :href="record.url" target="_blank" rel="noreferrer">{{t('research.records.openSource')}}</a>
+     <a v-if="record.url && safeHref(record.url)" class="text-btn" :href="safeHref(record.url ?? '') ?? undefined" target="_blank" rel="noopener noreferrer">{{t('research.records.openSource')}}</a>
      <div v-for="claim in inheritedClaims.get(record.id)" :key="claim.id" class="claim" :data-claim-id="claim.id" :class="{flash:flash===claim.id}">
       <p>{{claim.text}}</p>
       <blockquote v-for="(citation,index) in claim.evidence||[]" :key="index">

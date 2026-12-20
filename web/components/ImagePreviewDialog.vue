@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /** 图片大图预览对话框（块E2）：按 diagram-preview-dialog.tsx 交互语义复刻到 img 源——
  *  滚轮以光标为中心缩放、拖拽平移、键盘 +/−/0/Escape、适应视口按钮。 */
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import {ignoredKeyEvent} from '../keyboardShortcuts';
+import { cycleModalFocus } from '../ui/modalFocus';
 import { clampDiagramScale, fitDiagramToViewport, panDiagram, zoomDiagramAtPoint, type DiagramViewportTransform } from '../conversation/diagramViewport';
 const props = defineProps<{ open: boolean; src: string; title: string }>();
 const emit = defineEmits<{ (e: 'close'): void }>();
@@ -56,9 +57,10 @@ function onPointerUp(event: PointerEvent): void {
   if (dragPointerId === event.pointerId) { dragPointerId = null; dragging.value = false; }
 }
 function onKeyDown(event: KeyboardEvent): void {
-  if (!props.open || ignoredKeyEvent(event) || event.ctrlKey || event.metaKey || event.altKey || (event.shiftKey && event.key !== '+')) return;
-  const modal = [...document.querySelectorAll('[role=dialog][aria-modal=true]')].at(-1);
+  if (!props.open || ignoredKeyEvent(event) || event.ctrlKey || event.metaKey || event.altKey || (event.shiftKey && event.key !== '+' && event.key !== 'Tab')) return;
+  const modal = topModal();
   if (!modal?.matches('.image-preview-overlay')) return;
+  if (event.key === 'Tab') { cycleModalFocus(modal, event); return; } // 焦点留在模态内
   if (event.target instanceof Element && event.target.closest('input,textarea,[contenteditable=true]')) return;
   if (!['Escape','+','=','-','0'].includes(event.key)) return;
   event.preventDefault(); event.stopImmediatePropagation();
@@ -67,13 +69,25 @@ function onKeyDown(event: KeyboardEvent): void {
   if (event.key === '-') { zoomBy(0.85); return; }
   if (event.key === '0') { zoomToFit(); }
 }
+function topModal(): HTMLElement | null { return [...document.querySelectorAll<HTMLElement>('[role=dialog][aria-modal=true]')].at(-1) ?? null; }
+let previousFocus: HTMLElement | null = null;
+// 模态打开时焦点进入对话框（落在关闭按钮），关闭后回到触发预览的元素
+function enterDialog(): void {
+  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  window.addEventListener('keydown', onKeyDown, true);
+  void nextTick(() => topModal()?.querySelector<HTMLElement>('[data-dialog-close]')?.focus());
+}
+function leaveDialog(): void {
+  window.removeEventListener('keydown', onKeyDown, true);
+  if (previousFocus?.isConnected) previousFocus.focus();
+}
 watch(() => props.open, open => {
-  if (open) { loaded.value = !!image.value?.complete; transform.value = { ...defaultTransform }; window.addEventListener('keydown', onKeyDown, true); }
-  else window.removeEventListener('keydown', onKeyDown, true);
+  if (open) { loaded.value = !!image.value?.complete; transform.value = { ...defaultTransform }; enterDialog(); }
+  else leaveDialog();
 });
 function onImageLoad(): void { loaded.value = true; }
 onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown, true));
-onMounted(() => { if (props.open) window.addEventListener('keydown', onKeyDown, true); });
+onMounted(() => { if (props.open) enterDialog(); });
 </script>
 <template>
   <Teleport to="body">
@@ -85,7 +99,7 @@ onMounted(() => { if (props.open) window.addEventListener('keydown', onKeyDown, 
           <span class="image-preview-zoom" aria-live="polite">{{ zoomPercent }}%</span>
           <button type="button" aria-label="放大" @click="zoomBy(1.18)">+</button>
           <button type="button" aria-label="适应窗口" @click="zoomToFit()">适应</button>
-          <button type="button" aria-label="关闭预览" @click="emit('close')">×</button>
+          <button type="button" aria-label="关闭预览" data-dialog-close @click="emit('close')">×</button>
         </span>
       </header>
       <div ref="viewport" class="image-preview-viewport" @wheel="onWheel" @pointerdown="onPointerDown" @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerUp">

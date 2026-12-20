@@ -1,6 +1,6 @@
 {
   "name": "prism-agent",
-  "version": "0.2.7-beta",
+  "version": "0.2.8-beta",
   "private": true,
   "type": "module",
   "engines": {
@@ -15,7 +15,7 @@
     "start": "node dist/src/server.js",
     "dev": "pnpm run build && pnpm start",
     "user:create": "node scripts/create-user.mjs",
-    "migrate": "node -e \"const{Db,defaultDbPath}=await import(String.raw`./dist/src/storage/db.js`);const{archiveLegacyMock}=await import(String.raw`./dist/src/storage/legacy.js`);const{migrate,defaultMigrationsDir}=await import(String.raw`./dist/src/storage/migrate.js`);const db=new Db(defaultDbPath(process.env.DEBATE_DATA_DIR||String.raw`./.data`));archiveLegacyMock(db);console.log(migrate(db,defaultMigrationsDir()));db.close()\" --input-type=module",
+    "migrate": "node --input-type=module -e \"const fs=await import('node:fs');const path=await import('node:path');const target=path.resolve(process.env.DEBATE_DATA_DIR||'./.data');const shown=fs.existsSync(target)?fs.realpathSync(target):target;if(!process.env.DEBATE_DATA_DIR&&!process.argv.includes('--yes')){console.error('未显式指定数据目录，默认为 '+shown+'（开发仓的 .data 可能软链到正式数据目录）。确认请设置 DEBATE_DATA_DIR，或追加 --yes。');process.exit(1)}console.log('迁移数据目录：'+shown);const{Db,defaultDbPath}=await import('./dist/src/storage/db.js');const{archiveLegacyMock}=await import('./dist/src/storage/legacy.js');const{migrate,defaultMigrationsDir}=await import('./dist/src/storage/migrate.js');const db=new Db(defaultDbPath(target));archiveLegacyMock(db);console.log(migrate(db,defaultMigrationsDir()));db.close()\"",
     "desktop": "electron .",
     "package": "node scripts/installer/build-desktop.mjs",
     "test:desktop": "node -e \"require('electron')\" && node --test desktop/*.test.cjs desktop/updates/*.test.cjs"
@@ -43,7 +43,7 @@
     "electron": "45.3.3",
     "electron-builder": "26.18.0",
     "typescript": "5.9.3",
-    "vite": "7.3.7",
+    "vite": "7.3.8",
     "vue-tsc": "3.3.14"
   },
   "main": "desktop/main.cjs",

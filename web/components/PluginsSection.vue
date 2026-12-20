@@ -2,6 +2,7 @@
 import { ref } from 'vue';
 import { v1 } from '../api';
 import { toastSuccess, toastError } from '../ui/toast';
+import { safeHref } from '../conversation/markdown';
 
 import type { SkillPackage, SkillCatalogEntry, SkillPackageCatalog } from '../../contracts/skills';
 import UiIcon from './UiIcon.vue';
@@ -63,7 +64,7 @@ async function installFromCatalog(entry: SkillCatalogEntry & { installed: boolea
         <small>{{ entry.publisher?.name ?? '' }}<template v-if="entry.keywords?.length"> · {{ entry.keywords.join(' / ') }}</template></small>
       </div>
       <div class="plugins-package-actions">
-        <a v-if="entry.homepage" class="btn" :href="entry.homepage" target="_blank" rel="noopener noreferrer">查看来源</a>
+        <a v-if="entry.homepage && safeHref(entry.homepage)" class="btn" :href="safeHref(entry.homepage ?? '') ?? undefined" target="_blank" rel="noopener noreferrer">查看来源</a>
         <button class="btn btn-solid" :disabled="!!managing || entry.installed" @click="installFromCatalog(entry)">{{ entry.installed ? '已安装' : (managing === 'install' ? '正在安装…' : '安装') }}</button>
       </div>
     </div>

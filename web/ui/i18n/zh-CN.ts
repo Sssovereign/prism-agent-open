@@ -313,6 +313,7 @@ export const zhCN: Record<string, string> = {
     'stopReason.RUNNER_EXITED': '执行进程已中断',
     'stopReason.RUNNER_SPAWN_FAILED': '执行进程启动失败',
     'stopReason.WORKER_CHANNEL_CLOSED': '执行通道断开',
+    'stopReason.WORKER_START_TIMEOUT': '执行进程启动超时（2分钟内未完成握手）',
     'stopReason.INTERRUPTED_RESTART': '服务重启时任务被中断',
     'stopReason.budget_exceeded': '已达用量上限',
     'stopReason.FORK_HISTORY': '历史分叉记录',
@@ -470,7 +471,6 @@ export const zhCN: Record<string, string> = {
     'settings.advanced.product': '产品',
     'settings.advanced.hostVersion': '宿主版本',
     'settings.advanced.businessVersion': '业务版本',
-    'settings.advanced.apiVersion': '接口版本',
     'settings.advanced.reading': '读取中…',
     'settings.advanced.footnote': '连接测试通过 Pi SDK 发起，最长20秒，最多128个输出 Token。普通任务使用所选模型自主执行；连接探测与任务执行分别计量。',
 

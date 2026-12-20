@@ -10,9 +10,18 @@ export function toolState(state: string, error?: string | null, runStatus = ''):
 }
 /** A seq is scoped to a run. HTTP replay may arrive behind the live high-water mark. */
 export function mergeEvents(previous: ConversationEvent[], incoming: ConversationEvent[]): ConversationEvent[] {
+  // 追加快路径（SSE 常态：每来一条事件合并一次）：已有事件有序且来件都在最高序号之后，直接拼接，不建表不重排
+  if (previous.length && incoming.length) {
+    let ordered = true;
+    for (let i = 1; i < previous.length && ordered; i++) ordered = previous[i - 1]!.seq <= previous[i]!.seq;
+    if (ordered && incoming[0]!.seq > previous[previous.length - 1]!.seq) return [...previous, ...incoming];
+  }
   const map = new Map(previous.map(e => [e.seq, e]));
   for (const event of incoming) if (!map.has(event.seq)) map.set(event.seq, event);
-  return [...map.values()].sort((a,b) => a.seq-b.seq);
+  const merged = [...map.values()];
+  // Map 保留插入顺序：已有序（如按序回放的整段事件）就不必再排序
+  for (let i = 1; i < merged.length; i++) if (merged[i - 1]!.seq > merged[i]!.seq) return merged.sort((a, b) => a.seq - b.seq);
+  return merged;
 }
 const str = (v: unknown) => typeof v === 'string' ? v : '';
 const noticeTypes: Record<string,string> = { 'context.compaction.started':'正在压缩上下文', 'context.compaction.completed':'上下文已压缩并确认', 'context.compaction.failed':'上下文压缩失败', 'run.inherited_artifacts':'已继承此前任务产物', 'run.complete_rejected':'完成提议未通过', 'run.needs_reconciliation':'执行结果需要核对' };

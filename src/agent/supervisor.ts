@@ -93,6 +93,8 @@ export interface SupervisorOptions {
 
 const HEARTBEAT_INTERVAL_MS = 5_000;
 const HEARTBEAT_STALE_MS = 15_000;
+/** 启动宽限：worker停留starting（未确认nonce）超过该时长即判启动失败，不再等30分钟运行预算。 */
+const START_STALE_MS = 120_000;
 const TICKET_TTL_MS = 30 * 60_000;
 const APPROVAL_TTL_MS = 10 * 60_000;
 const RUN_BUDGET_MS = 30 * 60_000;
@@ -585,7 +587,8 @@ export class Supervisor {
         const stderrTail: string[] = [];
         proc.stderr?.on('data', (chunk: Buffer) => {
             const text = chunk.toString('utf8');
-            stderrTail.push(...text.split('\n').slice(0, 20));
+            // 每段只留末尾行：崩溃原因在输出的最后，整段截前20行会把它丢掉
+            stderrTail.push(...text.split('\n').slice(-20));
             if (stderrTail.length > 40) stderrTail.splice(0, stderrTail.length - 40);
             // 运行器stderr转发为审计事件（定位挂起/崩溃；不进公开时间线）
             if (text.trim()) this.emit(runId, 'runner.stderr', { text: text.slice(0, 1000) }, 'audit', attemptId);
@@ -1920,6 +1923,24 @@ export class Supervisor {
             if (run?.status === 'running' && !active) {
                 this.db.db.prepare(`UPDATE runs SET status='needs_reconciliation', updated_at=? WHERE id=?`).run(new Date().toISOString(), row.run_id);
                 this.emit(row.run_id, 'run.needs_reconciliation', { reason: 'WORKER_HEARTBEAT_LOST' }, 'public');
+            }
+        }
+        // 尚未完成启动握手的worker（state=starting）同样受看门狗约束：启动宽限内没有确认nonce即判启动失败；
+        // 已握手（nonce已确认、状态行尚未更新）或属于旧attempt的不动。
+        const startDeadline = new Date(Date.now() - START_STALE_MS).toISOString();
+        const stalled = this.db.db.prepare(`SELECT wi.attempt_id, wi.id, pt.run_id FROM worker_instances wi JOIN attempts a ON a.id=wi.attempt_id JOIN phase_tasks pt ON pt.id=a.phase_task_id
+            WHERE wi.state='starting' AND wi.created_at < ?`).all(startDeadline) as unknown as Array<{ attempt_id: string; id: string; run_id: string }>;
+        for (const row of stalled) {
+            const active = this.active.get(row.run_id);
+            if (active?.attemptId === row.attempt_id && active.nonceConfirmed) continue;
+            const current = active?.attemptId === row.attempt_id ? active : undefined;
+            this.db.db.prepare(`UPDATE worker_instances SET state='lost', updated_at=? WHERE id=? AND state='starting'`).run(new Date().toISOString(), row.id);
+            this.emit(row.run_id, 'runner.start_stalled', { attemptId: row.attempt_id, graceMs: START_STALE_MS }, 'audit', row.attempt_id);
+            if (current) { void this.failRun(row.run_id, 'WORKER_START_TIMEOUT'); continue; }
+            const run = this.db.db.prepare('SELECT status FROM runs WHERE id=?').get(row.run_id) as { status: string } | undefined;
+            if (run?.status === 'running' && !active) {
+                this.db.db.prepare(`UPDATE runs SET status='needs_reconciliation', updated_at=? WHERE id=?`).run(new Date().toISOString(), row.run_id);
+                this.emit(row.run_id, 'run.needs_reconciliation', { reason: 'WORKER_START_TIMEOUT' }, 'public');
             }
         }
     }

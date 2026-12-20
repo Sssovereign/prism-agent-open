@@ -207,8 +207,11 @@ if (existsSync(macBinary)) {
   if (!smoke.hasRoot || !smoke.health?.data || smoke.health.data.businessVersion !== pkg.version) {
     throw new Error(`打包冒烟未通过：${JSON.stringify(smoke).slice(0, 400)}`);
   }
-  gate.smoke = { appVersion: smoke.appVersion, businessVersion: smoke.health.data.businessVersion, backendPid: smoke.backendPid, title: smoke.title };
-  console.log(`打包门禁：mac 冒烟通过（${smoke.appVersion}，health 正常）`);
+  // 安全边界随冒烟一并把关：不带桌面令牌直达后端必须被拒（403），渲染进程不得暴露 node
+  if (smoke.blocked !== 403) throw new Error(`打包冒烟未通过：无桌面令牌请求后端应返回403，实际 ${smoke.blocked}`);
+  if (smoke.node !== false) throw new Error('打包冒烟未通过：渲染进程暴露了 nodeIntegration');
+  gate.smoke = { appVersion: smoke.appVersion, businessVersion: smoke.health.data.businessVersion, backendPid: smoke.backendPid, title: smoke.title, blocked: smoke.blocked, node: smoke.node };
+  console.log(`打包门禁：mac 冒烟通过（${smoke.appVersion}，health 正常，无令牌请求 ${smoke.blocked}，渲染进程无 node）`);
 }
 const files = readdirSync(out).filter(name => name.includes(pkg.version) && /\.(dmg|exe|zip)$/.test(name));
 writeFileSync(join(out, 'SHA256SUMS.txt'), files.map(name => `${createHash('sha256').update(readFileSync(join(out, name))).digest('hex')}  ${name}`).join('\n') + '\n');

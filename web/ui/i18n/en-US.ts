@@ -312,6 +312,7 @@ export const enUS: Record<string, string> = {
     'stopReason.RUNNER_EXITED': 'The runner process was interrupted',
     'stopReason.RUNNER_SPAWN_FAILED': 'The runner process failed to start',
     'stopReason.WORKER_CHANNEL_CLOSED': 'The execution channel closed',
+    'stopReason.WORKER_START_TIMEOUT': 'The runner process did not finish starting within 2 minutes',
     'stopReason.INTERRUPTED_RESTART': 'The task was interrupted by a service restart',
     'stopReason.budget_exceeded': 'Usage limit reached',
     'stopReason.FORK_HISTORY': 'Forked history record',
@@ -469,7 +470,6 @@ export const enUS: Record<string, string> = {
     'settings.advanced.product': 'Product',
     'settings.advanced.hostVersion': 'Host version',
     'settings.advanced.businessVersion': 'Business version',
-    'settings.advanced.apiVersion': 'API version',
     'settings.advanced.reading': 'Reading…',
     'settings.advanced.footnote': 'Connection probes go through the Pi SDK: up to 20 seconds and 128 output tokens. Regular tasks run autonomously with the selected model; probes and task execution are metered separately.',
 

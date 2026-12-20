@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 单条 toast：进入动画、自动消失计时、200ms 过渡后移除。
  *  对齐 ZCode a9fe401 toast.tsx 的 ToastMessage。 */
-import { onMounted, ref, watch } from 'vue';
+import { onMounted, onUnmounted, ref, watch } from 'vue';
 import type { ToastItem } from '../../ui/toast';
 import { TOAST_TRANSITION_DURATION_MS } from '../../ui/toast';
 
@@ -27,6 +27,9 @@ onMounted(() => {
 
 // 持续中的 Toast 用 duration=0；切到终态时更新 duration，重新启动自动消失计时。
 watch(() => props.item.durationMs, (value) => scheduleTimeout(value));
+
+// 组件被整体卸载（如切换项目清空提示栈）时清掉未触发的计时，避免卸载后再 emit
+onUnmounted(() => { if (removeTimer !== undefined) clearTimeout(removeTimer); });
 
 function dismissWithTransition() {
   if (removeTimer !== undefined) clearTimeout(removeTimer);

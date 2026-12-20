@@ -103,7 +103,7 @@ export function buildProductApp(dataDir: string, options: { serveWeb?: boolean; 
     const identity = resolveHostIdentity();
     return reply.code(200).header('x-request-id', requestIdOf(req)).send({
       data: {
-        version: '0.2.1',
+        version: identity.businessVersion, // 旧字段，与业务版本同值，仅为兼容保留
         productVersion: identity.businessVersion,
         businessVersion: identity.businessVersion,
         hostVersion: identity.hostVersion,

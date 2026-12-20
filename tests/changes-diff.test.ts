@@ -67,6 +67,67 @@ test('lineDiff: 修改/新建/删除三类补丁、无变化空串、超限截�
     assert.ok(truncated.patch.includes(`${DIFF_TRUNCATED_MARKER_PREFIX}1000`), `应省略 1000 行：${truncated.patch.slice(-200)}`);
 });
 
+/** 用补丁从修改前文本还原修改后文本：上下文行与删除行游走before，上下文行与新增行产出after。 */
+function applyUnifiedPatch(before: string[], patch: string): string[] {
+    const lines = patch.split('\n');
+    const out: string[] = [];
+    let cursor = 0;
+    for (let i = 2; i < lines.length && lines[i] !== '';) {
+        const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@$/.exec(lines[i]!)!;
+        const oldStart = Number(hunk[1]), oldCount = hunk[2] === undefined ? 1 : Number(hunk[2]);
+        const newCount = hunk[4] === undefined ? 1 : Number(hunk[4]);
+        const target = oldCount === 0 ? oldStart : oldStart - 1;
+        while (cursor < target) out.push(before[cursor++]!);
+        let oldSeen = 0, newSeen = 0;
+        for (i += 1; oldSeen < oldCount || newSeen < newCount; i += 1) {
+            const kind = lines[i]![0], text = lines[i]!.slice(1);
+            if (kind === '+' || kind === ' ') out.push(text);
+            if (kind === '+') newSeen++;
+            else { assert.equal(before[cursor], text); cursor++; oldSeen++; if (kind === ' ') newSeen++; }
+        }
+    }
+    while (cursor < before.length) out.push(before[cursor++]!);
+    return out;
+}
+
+test('lineDiff: 4000行文件局部修改只产出一个小hunk，公共前后缀不进入计算，补丁可完整还原', () => {
+    const lines = Array.from({ length: 4000 }, (_, i) => `line ${i} ${'x'.repeat(60)}`);
+    const edited = [...lines];
+    for (let i = 1998; i < 2003; i++) edited[i] = `changed ${i}`;
+    const result = buildUnifiedDiff(lines.join('\n'), edited.join('\n'), 'a/big.txt', 'b/big.txt');
+    assert.equal(result.truncated, false);
+    assert.equal(result.addedLines, 5); assert.equal(result.removedLines, 5);
+    assert.equal(result.patch.split('\n').filter(l => l.startsWith('@@')).length, 1, '局部修改应只有一个hunk');
+    assert.ok(result.patch.includes('@@ -1996,11 +1996,11 @@'), result.patch.slice(0, 160));
+    assert.deepEqual(applyUnifiedPatch(lines, result.patch), edited);
+    // 内容相同（含两侧都超过行数上限）直接返回空补丁，不标记截断
+    const identical = buildUnifiedDiff(lines.join('\n'), lines.join('\n'), 'a/f', 'b/f');
+    assert.deepEqual(identical, { patch: '', truncated: false, addedLines: 0, removedLines: 0 });
+});
+
+test('lineDiff: 公共前后缀与整数intern之后的结果仍是最小编辑，补丁可还原', () => {
+    // 参考实现：按定义递推的LCS长度，不经过被测代码的路径
+    const lcsLength = (a: string[], b: string[]): number => {
+        const table = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1));
+        for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) {
+            table[i]![j] = a[i] === b[j] ? table[i + 1]![j + 1]! + 1 : Math.max(table[i + 1]![j]!, table[i]![j + 1]!);
+        }
+        return table[0]![0]!;
+    };
+    let seed = 20261220;
+    const rand = (n: number): number => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+    const alphabet = Array.from({ length: 12 }, (_, i) => `l${i}`);
+    for (let round = 0; round < 400; round++) {
+        const before = Array.from({ length: rand(40) }, () => alphabet[rand(12)]!);
+        const after = before.flatMap(line => { const r = rand(20); return r < 2 ? [] : r < 4 ? [alphabet[rand(12)]!, line] : r < 5 ? [alphabet[rand(12)]!] : [line]; }).slice(0, round % 5 === 0 ? rand(60) : undefined);
+        const result = buildUnifiedDiff(before.join('\n'), after.join('\n'), 'a/f', 'b/f');
+        const expected = lcsLength(before, after);
+        assert.equal(result.removedLines, before.length - expected, `第${round}轮：删除行数不是最小`);
+        assert.equal(result.addedLines, after.length - expected, `第${round}轮：新增行数不是最小`);
+        assert.deepEqual(applyUnifiedPatch(before, result.patch), after, `第${round}轮：补丁无法还原`);
+    }
+});
+
 test('patchDiff: hunk 正文提取、文件头过滤、上限封顶与协议 marker', () => {
     const patch = '--- a/t.txt\n+++ b/t.txt\n@@ -1,4 +1,4 @@\n a\n-b\n+c\n d\n';
     const lines = getPlainTextPatchPreviewLines(patch);

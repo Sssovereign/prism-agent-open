@@ -4,7 +4,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readdir, stat, readFile, mkdir, writeFile } from 'node:fs/promises';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { join, basename } from 'node:path';
+import { resolvePinnedAddress } from '../models/network.js';
 import type { Db } from '../storage/db.js';
 import { PathDenied, normalizeRelative, resolveWithinGrant, isInside } from './paths.js';
 import { getGrant, type GrantRow } from './picker.js';
@@ -106,96 +109,120 @@ export async function saveUpload(db: Db, dataDir: string, projectId: string, fil
   return persistBytes(db, dataDir, { projectId, grantId: null, kind: 'upload', displayName: safeName, bytes, locator: { originalName: safeName, uploadedAt: nowIso() } });
 }
 
-// —— 联网抓取：拒绝本地/内网地址与重定向绕过 ——
+// —— 联网抓取：拒绝本地/内网地址；DNS只解析一次并固定到连接（防重绑定）；逐跳重新校验（防重定向绕过） ——
 
-const PRIVATE_V4 = ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.168.0.0/16', '198.18.0.0/15', '224.0.0.0/3'];
+const FETCH_USER_AGENT = 'DebateWorkbench/0.2 resource-fetch';
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-function ipv4ToInt(ip: string): number {
-  const parts = ip.split('.').map(Number);
-  return ((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>> 0;
-}
+export interface PinnedAddress { address: string; family: number }
+/** 把主机名解析成一个已校验的公开地址；连接层只使用这个结果，不再查DNS。 */
+export type HostResolver = (hostname: string, signal: AbortSignal) => Promise<PinnedAddress>;
 
-function isPrivateIpv4(ip: string): boolean {
-  const value = ipv4ToInt(ip);
-  return PRIVATE_V4.some(cidr => {
-    const [network, bitsStr] = cidr.split('/');
-    const bits = Number(bitsStr);
-    const mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
-    // 两侧都转无符号：带符号位网络的 & 结果为负int32，不转置会漏判192.168/10/172.16等
-    return ((value & mask) >>> 0) === ((ipv4ToInt(network!) & mask) >>> 0);
+/** 域名只解析一次：结果经公开地址校验后固定给连接使用；受限地址与解析失败一律HOST_DENIED。 */
+const resolvePublicHost: HostResolver = async (hostname, signal) => {
+  const host = hostname.replace(/^\[|\]$/g, '');
+  if (process.env.DEBATE_ALLOW_LOCAL_FETCH === '1') { // 仅测试钩子，回执如实记录
+    if (isIP(host)) return { address: host, family: isIP(host) };
+    const [first] = await lookup(host, { all: true, verbatim: true }).catch(() => []);
+    if (!first) throw new Error('HOST_DENIED');
+    return first;
+  }
+  try { return await resolvePinnedAddress(host, signal); }
+  catch { throw new Error(signal.aborted ? 'FETCH_ABORTED' : 'HOST_DENIED'); }
+};
+
+/** 用固定地址发请求：连接层不再查DNS；TLS的SNI与证书校验仍按主机名进行。 */
+function requestPinned(url: URL, chosen: PinnedAddress, signal: AbortSignal): Promise<IncomingMessage> {
+  const transport = url.protocol === 'https:' ? httpsRequest : httpRequest;
+  return new Promise((resolve, reject) => {
+    const request = transport(url, {
+      method: 'GET', signal, headers: { 'user-agent': FETCH_USER_AGENT, accept: '*/*', connection: 'close' },
+      lookup: ((_name: string, options: { all?: boolean }, callback: (...args: unknown[]) => void) =>
+        options.all ? callback(null, [chosen]) : callback(null, chosen.address, chosen.family)) as never,
+    }, resolve);
+    request.on('error', reject);
+    request.end();
   });
 }
 
-function isPrivateIpv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  if (lower === '::' || lower === '::1') return true;
-  if (lower.startsWith('fe80') || lower.startsWith('fc') || lower.startsWith('fd')) return true;
-  if (lower.startsWith('::ffff:')) return isPrivateIpv4(lower.slice(7)); // IPv4映射地址
-  return false;
-}
-
-function isPrivateAddress(ip: string): boolean {
-  const family = isIP(ip);
-  if (family === 4) return isPrivateIpv4(ip);
-  if (family === 6) return isPrivateIpv6(ip);
-  return true; // 无法识别的格式一律视为不可抓取
-}
-
-async function assertPublicHost(hostname: string): Promise<void> {
-  if (process.env.DEBATE_ALLOW_LOCAL_FETCH === '1') return; // 仅测试钩子，回执如实记录
-  if (isIP(hostname) !== 0) {
-    if (isPrivateAddress(hostname)) throw new Error('HOST_DENIED');
-    return;
+/** 累计读取响应体：超过上限立即中止连接，不等整个响应体落地再判断。 */
+export async function collectBounded(stream: AsyncIterable<unknown>, limit: number, onChunk: () => void = () => undefined): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    size += bytes.byteLength;
+    if (size > limit) throw new Error('INPUT_TOO_LARGE');
+    chunks.push(bytes);
+    onChunk();
   }
-  const addresses = await lookup(hostname, { all: true, verbatim: true }).catch(() => { throw new Error('HOST_DENIED'); });
-  if (addresses.length === 0 || addresses.some(a => isPrivateAddress(a.address))) throw new Error('HOST_DENIED');
+  return Buffer.concat(chunks, size);
+}
+
+/** 等待响应头与响应体每一段数据的空闲上限、整次抓取（含重定向）的总上限；测试用环境变量覆盖。 */
+function fetchLimits(): { idleMs: number; totalMs: number } {
+  const idleMs = Number(process.env.PRISM_WEB_FETCH_IDLE_MS ?? 20_000);
+  const totalMs = Number(process.env.PRISM_WEB_FETCH_TOTAL_MS ?? 60_000);
+  return { idleMs: idleMs > 0 ? idleMs : 20_000, totalMs: totalMs > 0 ? totalMs : 60_000 };
+}
+
+/** 超时覆盖整次抓取：总时限封顶，空闲时限在收到响应头与每段响应体数据时续期；超时按抓取失败上报。 */
+async function withDeadline<T>(run: (signal: AbortSignal, renew: () => void) => Promise<T>): Promise<T> {
+  const { idleMs, totalMs } = fetchLimits();
+  const controller = new AbortController();
+  let idle: NodeJS.Timeout | undefined;
+  const renew = () => { clearTimeout(idle); idle = setTimeout(() => controller.abort(), idleMs); };
+  renew();
+  const total = setTimeout(() => controller.abort(), totalMs);
+  try { return await run(controller.signal, renew); }
+  catch (error) {
+    if (controller.signal.aborted) throw new Error('FETCH_FAILED');
+    throw error;
+  } finally { clearTimeout(idle); clearTimeout(total); }
 }
 
 export interface WebFetchResult { resourceId: string; version: number; contentHash: string; sizeBytes: number; finalUrl: string }
 
-/** 抓取并版本化：逐跳重新校验地址（防重定向绕过）；仅http/https；≤50MiB。 */
-export async function fetchWebResource(db: Db, dataDir: string, projectId: string, rawUrl: string): Promise<WebFetchResult> {
+/** 抓取并版本化：逐跳解析并固定地址（防重定向绕回内网与DNS重绑定）；仅http/https；≤50MiB。 */
+export async function fetchWebResource(db: Db, dataDir: string, projectId: string, rawUrl: string, options: { resolveHost?: HostResolver } = {}): Promise<WebFetchResult> {
   let url: URL;
   try { url = new URL(rawUrl); } catch { throw new Error('URL_INVALID'); }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('URL_INVALID');
   if (url.username || url.password) throw new Error('URL_INVALID');
 
-  const response = await boundedFetch(url, 0);
-  const contentType = response.headers.get('content-type') ?? 'application/octet-stream';
-  const declared = Number(response.headers.get('content-length') ?? '0');
-  if (declared > MAX_FILE_BYTES) throw new Error('INPUT_TOO_LARGE');
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.byteLength > MAX_FILE_BYTES) throw new Error('INPUT_TOO_LARGE');
+  const { headers, bytes, finalUrl } = await withDeadline((signal, renew) => boundedFetch(url, options.resolveHost ?? resolvePublicHost, signal, renew));
+  const contentType = headers.get('content-type') ?? 'application/octet-stream';
   const saved = await persistBytes(db, dataDir, {
     projectId, grantId: null, kind: 'web', displayName: basename(url.pathname) || url.hostname,
-    bytes: buffer, sourceUrl: response.url || url.href,
-    locator: { finalUrl: response.url || url.href, contentType, fetchedAt: nowIso() },
+    bytes, sourceUrl: finalUrl,
+    locator: { finalUrl, contentType, fetchedAt: nowIso() },
   });
-  return { ...saved, finalUrl: response.url || url.href };
+  return { ...saved, finalUrl };
 }
 
-async function boundedFetch(url: URL, hop: number, redirectChain: string[] = []): Promise<{ ok: true; headers: Headers; arrayBuffer: () => Promise<ArrayBuffer>; url: string }> {
+async function boundedFetch(url: URL, resolveHost: HostResolver, signal: AbortSignal, renew: () => void, hop = 0, redirectChain: string[] = []): Promise<{ headers: Headers; bytes: Buffer; finalUrl: string }> {
   if (hop > 3) throw new Error('URL_INVALID');
-  await assertPublicHost(url.hostname);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20_000);
-  try {
-    const response = await fetch(url, { redirect: 'manual', signal: controller.signal, headers: { 'user-agent': 'DebateWorkbench/0.2 resource-fetch' } });
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get('location');
-      await response.arrayBuffer().catch(() => undefined);
-      if (!location) throw new Error('URL_INVALID');
-      const next = new URL(location, url);
-      if (next.protocol !== 'http:' && next.protocol !== 'https:') throw new Error('URL_INVALID');
-      if (redirectChain.includes(next.href)) throw new Error('URL_INVALID'); // 重定向环
-      await assertPublicHost(next.hostname); // 重定向逐跳校验，不允许绕回内网
-      return boundedFetch(next, hop + 1, [...redirectChain, url.href]);
-    }
-    if (!response.ok) throw new Error('FETCH_FAILED');
-    return { ok: true, headers: response.headers, arrayBuffer: () => response.arrayBuffer(), url: response.url || url.href };
-  } finally {
-    clearTimeout(timer);
+  const chosen = await resolveHost(url.hostname, signal);
+  const response = await requestPinned(url, chosen, signal);
+  renew();
+  const status = response.statusCode ?? 0;
+  if (REDIRECT_STATUSES.has(status)) {
+    const location = response.headers.location;
+    response.destroy();
+    if (!location) throw new Error('URL_INVALID');
+    let next: URL;
+    try { next = new URL(location, url); } catch { throw new Error('URL_INVALID'); }
+    if (next.protocol !== 'http:' && next.protocol !== 'https:') throw new Error('URL_INVALID');
+    if (redirectChain.includes(next.href)) throw new Error('URL_INVALID'); // 重定向环
+    // 下一跳在boundedFetch开头重新解析并校验，不允许绕回内网
+    return boundedFetch(next, resolveHost, signal, renew, hop + 1, [...redirectChain, url.href]);
   }
+  if (status < 200 || status >= 300) { response.destroy(); throw new Error('FETCH_FAILED'); }
+  if (Number(response.headers['content-length'] ?? '0') > MAX_FILE_BYTES) { response.destroy(); throw new Error('INPUT_TOO_LARGE'); }
+  const bytes = await collectBounded(response, MAX_FILE_BYTES, renew);
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(response.headers)) if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(', ') : value);
+  return { headers, bytes, finalUrl: url.href };
 }
 
 // —— 资源列表与版本读取 ——

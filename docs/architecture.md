@@ -1,6 +1,6 @@
 # 当前架构与源码
 
-本页维护现有实现的职责与行为边界；当前版本和验证见工程状态，后续计划见路线图。普通Agent已实现，0.0.2-beta增加受控辩论／独立陪审试验版。
+本页维护现有实现的职责与行为边界；当前版本和验证见工程状态，后续计划见路线图。普通Agent与辩论／独立评审均已实现并随公开测试版发行，当前公开测试版为`0.2.7-beta`（2026-12-19发布）。
 
 | 位置 | 现有职责 |
 | --- | --- |
@@ -178,6 +178,14 @@ API：`GET /api/v1/skills`返回技能、诊断和当前账号已安装包；`PO
 任务优先使用已启用联网搜索的模型接口及其 Key。接口未启用绑定时，查询按该账号「联网搜索」设置执行，可以使用独立搜索 Key，也可以显式引用匹配厂商的模型接口 Key。绑定或引用失效时会提示重新配置。普通任务与研究角色共用搜索可用性判断，研究角色的工具权限见[研究模式](research-protocol.md#执行身份与输入范围)。
 
 历史协议核对与覆盖范围见首批搜索服务、Kimi 接入和DeepSeek 接入。接口测试使用可控上游，真实供应商搜索验收以工程状态为准。
+
+## 内嵌浏览器
+
+普通任务模型可驱动 6 个 `browser_*` 工具：`browser_navigate`／`browser_snapshot`／`browser_screenshot`／`browser_click`／`browser_fill`／`browser_back`（`src/agent/toolExec.ts`），以`effect:'browser'`标注；审批上 ask 模式仅点击／填写询问，auto／full 不打断。宿主公告能力（桌面版可用）才向模型下发；纯 Web／验证环境不下发，调用按`BROWSER_UNAVAILABLE`明确报错。`screenshot` 要求当前模型支持图片输入。监督器转发前做导航 URL 校验（协议／账号信息／本机主机名／私网 IP 直连）并复用模型网关的解析纪律复核域名（Fake-IP 命中改走公共 DoH）。
+
+HTTP 接口在`src/agent/browserRoutes.ts`：`GET /api/v1/browser`查询能力与面板状态（纯 Web 返回`available:false`），`POST /api/v1/browser/panel`开关面板，`POST /api/v1/browser/command`供面板地址栏导航与后退（命令白名单仅 navigate／back，navigate 复用同一 URL 校验）；均需登录，两个 POST 另受全局写请求 CSRF 校验。监督器开始执行`browser_*`工具时发出`browser.activity`公开事件，前端据此自动展开浏览器面板：仅当用户正查看该 run 且应用前台可见时立即展开，否则记 pending，切回该任务或窗口重新可见时一次性补开，后台运行不抢屏。
+
+桌面侧由`desktop/browser-host.cjs`以隐藏无边框窗口承载页面（面板态即同一窗口贴合抽屉矩形）：独立内存分区会话不持久化 Cookie、不注入桌面令牌，权限请求、下载与 popup 全部拒绝。出网双层守卫：除监督器侧校验外，宿主`desktop/browser-guard.cjs`在分区 session 的`webRequest`层逐请求复核协议与解析（含重定向与子资源），Fake-IP 命中改走公共 DoH 复核，私网／保留地址一律拒绝。实施与验证见回执。
 
 ## 共享下拉选择
 

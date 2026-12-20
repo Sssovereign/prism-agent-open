@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -229,4 +229,28 @@ test('验收：MCP双下划线服务名可调用；修改环境后探针必须�
   await assert.rejects(callQualifiedMcpTool(db,USER,tool.qualifiedName,{},tool),/已变化/);
   const next=await probeMcpServer(db,USER,getMcpServer(db,id,USER)!);assert.equal(next[0]!.description,'after');
  }finally{closeMcpConnectionsForDb(db);db.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+// 空闲回收原先只在"下一次新建连接"时顺带执行：只用过一次的MCP服务进程会一直留到下次新建连接或应用退出。
+test('MCP管理器：空闲回收到期自动执行，不依赖下一次新建连接；回收后再次使用会重新连接', { timeout: 30_000 }, async t => {
+ const previous = process.env.PRISM_MCP_IDLE_MS;
+ process.env.PRISM_MCP_IDLE_MS = '400';
+ t.after(() => { if (previous === undefined) delete process.env.PRISM_MCP_IDLE_MS; else process.env.PRISM_MCP_IDLE_MS = previous; });
+ const { db, dir } = tempDb(), { probeMcpServer, getMcpServer, closeAllMcpConnections } = await import('../src/agent/mcpManager.js');
+ const script = join(dir, 'idle-server.mjs'), pidFile = join(dir, 'server.pid');
+ writeFileSync(script, `(await import('node:fs')).writeFileSync(process.argv[2],String(process.pid));let b='';process.stdin.on('data',c=>{b+=c;let i;while((i=b.indexOf('\\n'))>=0){const m=JSON.parse(b.slice(0,i));b=b.slice(i+1);let result;if(m.method==='initialize')result={protocolVersion:'2024-11-05',capabilities:{}};if(m.method==='tools/list')result={tools:[{name:'echo',description:'echo',inputSchema:{type:'object'},readOnlyHint:true}]};if(result)process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');}});`);
+ const id = insertServer(db, { name: 'idle-server', command: process.execPath });
+ db.db.prepare('UPDATE mcp_servers SET args_json=? WHERE id=?').run(JSON.stringify([script, pidFile]), id);
+ const server = getMcpServer(db, id, USER)!;
+ const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+ try {
+  assert.equal((await probeMcpServer(db, USER, server)).length, 1);
+  const first = Number(readFileSync(pidFile, 'utf8'));
+  assert.equal(alive(first), true, '探针完成后服务进程保持运行以备复用');
+  let waited = 0;
+  while (alive(first) && waited < 10_000) { await new Promise(resolve => setTimeout(resolve, 100)); waited += 100; }
+  assert.equal(alive(first), false, `空闲超过回收时限后服务进程应被关闭（已等待 ${waited}ms）`);
+  assert.equal((await probeMcpServer(db, USER, server)).length, 1, '回收后再次使用应重新连接');
+  assert.notEqual(Number(readFileSync(pidFile, 'utf8')), first, '应是新启动的服务进程');
+ } finally { closeAllMcpConnections('test'); db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
